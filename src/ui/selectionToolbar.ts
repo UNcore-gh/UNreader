@@ -2,12 +2,24 @@ import { openFloatingPanel, closeFloatingPanel } from "./floatingPanel";
 import { placeGrowingPopover, watchGrowingPopover } from "./growingPopover";
 import type { MobileSelectionInteractionController } from "./mobileSelectionInteraction";
 import { AI_ICON_NAME } from "./aiIcon";
-import { setIcon } from "obsidian";
+import { Platform, setIcon } from "obsidian";
 import { HIGHLIGHT_COLORS, highlightColorOf } from "../types";
 import type { AiToolEntry } from "../types";
 import * as debugLog from "../core/debugLog";
-import { occlusionCeiling, placeFloating, type Bounds } from "./floatingPlacement";
-import { keyboardBandOverlapTop, nativeBarOverlapTop, hardBottomEdge, subscribeKeyboardGeometry } from "./keyboardInset";
+import {
+	occlusionCeiling,
+	placeAnchoredCapsule,
+	placeAnchoredPanel,
+	placeFloating,
+	type Bounds,
+} from "./floatingPlacement";
+import {
+	hardBottomEdge,
+	keyboardBandOverlapTop,
+	nativeBarOverlapTop,
+	subscribeKeyboardGeometry,
+	usableBottom,
+} from "./keyboardInset";
 import { recordSelectionDiag } from "./selectionDiag";
 
 /**
@@ -63,6 +75,71 @@ function scrollHintEnabled(): boolean {
 	} catch {
 		return true;
 	}
+}
+
+export function isPhoneSheet(doc: Document): boolean {
+	const configured = (Platform as unknown as { isPhone?: boolean }).isPhone;
+	const mobile = Platform.isMobile || doc.body?.classList.contains("is-mobile");
+	return configured === true
+		|| doc.body?.classList.contains("is-phone")
+		|| (mobile && (doc.defaultView?.innerWidth ?? 0) <= 500);
+}
+
+export function keyboardOpen(doc: Document): boolean {
+	if (doc.body?.classList.contains("keyboard-shown")) return true;
+	try {
+		const raw = doc.defaultView?.getComputedStyle(doc.documentElement).getPropertyValue("--keyboard-height").trim();
+		const height = raw ? Number.parseFloat(raw) : 0;
+		return Number.isFinite(height) && height > 40;
+	} catch {
+		return false;
+	}
+}
+
+export function localAnchor(anchor: DOMRect | null, host: HTMLElement | null): DOMRect | null {
+	if (!anchor || !host) return anchor;
+	const rect = host.getBoundingClientRect();
+	return new DOMRect(
+		anchor.left - rect.left,
+		anchor.top - rect.top,
+		anchor.width,
+		anchor.height,
+	);
+}
+
+/** 手机 sheet 跟随宿主真实可用底边（键盘 / 原生栏之上），不依赖调用方传来的 stage 高度。 */
+export function phoneSheetBounds(host: HTMLElement | null, fallback: Bounds): Bounds {
+	if (!host) return fallback;
+	const rect = host.getBoundingClientRect();
+	const bottom = usableBottom(host);
+	const width = rect.width || fallback.width;
+	const height = Math.max(0, bottom - rect.top);
+	return { left: fallback.left ?? 0, top: fallback.top ?? 0, width, height };
+}
+
+function rangeViewportRect(range: Range): DOMRect | null {
+	try {
+		const doc = range.startContainer.ownerDocument;
+		const frame = doc?.defaultView?.frameElement as HTMLElement | null;
+		const fr = frame?.getBoundingClientRect();
+		const offsetLeft = fr?.left ?? 0;
+		const offsetTop = fr?.top ?? 0;
+		const rects = range.getClientRects();
+		for (let i = 0; i < rects.length; i += 1) {
+			const rect = rects[i];
+			if (!rect || rect.width < 1 || rect.height < 1) continue;
+			if (![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)) continue;
+			return new DOMRect(
+				rect.left + offsetLeft,
+				rect.top + offsetTop,
+				rect.width,
+				rect.height,
+			);
+		}
+	} catch {
+		// 选区所在 frame 已卸载。
+	}
+	return null;
 }
 
 /**
@@ -311,8 +388,8 @@ export class SelbarAiMenu {
 }
 
 /**
- * 选中文字后的浮动工具条：与 HighlightPopover 保持一致的工具条形态与定位。
- * 坐标为 body 本地坐标（readerView 已做宿主原点校正），通过 placeFloating 统一处理多边界场景。
+ * 选中文字后的浮动工具条：与 UNagent 的 AnnotationAction 同一套胶囊外观。
+ * 阅读器默认贴选区（桌面右上、手机左右/角落）；Markdown 仍可显式开启固定贴底模式。
  */
 export class SelectionToolbar {
 	readonly containerEl: HTMLElement;
@@ -325,11 +402,11 @@ export class SelectionToolbar {
 	private scrollEl!: HTMLElement;
 	private commentWrap!: HTMLElement;
 	private commentInput!: HTMLTextAreaElement;
-	/** 弹框标题（「添加评论」/「编辑评论」） */
+	/** 批注标题（「批注」/「批注 N」）。 */
 	private commentTitle!: HTMLElement;
-	/** 弹框顶部的原文引用（两行截断）：背板压暗了正文，这一行是「别写错地方」的锚点 */
-	private commentQuote!: HTMLElement;
 	private pickedColor = "yellow";
+	private highlightBtn: HTMLElement | null = null;
+	private highlightChip: HTMLElement | null = null;
 	private lastAnchorRect: DOMRect | null = null;
 	/** 本次选区的**视口坐标**矩形（md 侧注入；阅读器/无选区时为 null）。
 	 *
@@ -341,7 +418,7 @@ export class SelectionToolbar {
 	private lastBounds: Bounds | null = null;
 	private translateBtn: HTMLElement | null = null;
 	private translateDivider: HTMLElement | null = null;
-	/** 「高亮并添加评论」按钮及其前方分隔线（md 阅读模式没有落点，需整组收起）。 */
+	/** 「批注」按钮及其前方分隔线（md 阅读模式没有落点，需整组收起）。 */
 	private commentBtn: HTMLElement | null = null;
 	private commentDivider: HTMLElement | null = null;
 	private commentEnabled = true;
@@ -370,6 +447,10 @@ export class SelectionToolbar {
 	private snapToHardBottom = false;
 	/** 键盘 / 原生栏几何订阅（评论编辑区展开期间，或 repositionAlways 时挂着） */
 	private unwatchGeometry: (() => void) | null = null;
+	/** 锚定态下跟随窗口/书页滚动重新落位；评论编辑区和轨内模式不走这条路。 */
+	private viewportRaf = 0;
+	private viewportBound = false;
+	private readonly onViewportChange = (): void => this.scheduleViewportRefresh();
 	/** 「实测遮挡 → 抬高」的 rAF 句柄（见 scheduleAvoidOcclusion） */
 	private avoidRaf = 0;
 	/** 首次落位 visibility 过渡（110ms）结束后的**补检**定时器：
@@ -465,11 +546,76 @@ export class SelectionToolbar {
 		});
 	}
 
+	private bindViewportEvents(): void {
+		if (this.viewportBound) return;
+		const doc = this.containerEl.ownerDocument;
+		const win = doc.defaultView;
+		doc.addEventListener("scroll", this.onViewportChange, { capture: true, passive: true });
+		win?.addEventListener("resize", this.onViewportChange);
+		win?.addEventListener("orientationchange", this.onViewportChange);
+		win?.visualViewport?.addEventListener("resize", this.onViewportChange);
+		win?.visualViewport?.addEventListener("scroll", this.onViewportChange);
+		this.viewportBound = true;
+	}
+
+	private unbindViewportEvents(): void {
+		if (!this.viewportBound) return;
+		const doc = this.containerEl.ownerDocument;
+		const win = doc.defaultView;
+		doc.removeEventListener("scroll", this.onViewportChange, true);
+		win?.removeEventListener("resize", this.onViewportChange);
+		win?.removeEventListener("orientationchange", this.onViewportChange);
+		win?.visualViewport?.removeEventListener("resize", this.onViewportChange);
+		win?.visualViewport?.removeEventListener("scroll", this.onViewportChange);
+		this.viewportBound = false;
+	}
+
+	private scheduleViewportRefresh(): void {
+		if (!this.visible || this.commentOpen || this.railHost || this.fixed) return;
+		const win = this.containerEl.ownerDocument?.defaultView ?? window;
+		if (this.viewportRaf) win.cancelAnimationFrame(this.viewportRaf);
+		this.viewportRaf = win.requestAnimationFrame(() => {
+			this.viewportRaf = 0;
+			this.refreshFromSelection();
+		});
+	}
+
+	/** 书页滚动 / 窗口旋转 / 可视视口变化后，按当前 Range 重新贴选区；选区失效则收起。 */
+	refreshFromSelection(): boolean {
+		if (!this.visible || this.commentOpen || this.railHost || !this.snapshot) return true;
+		const rect = this.selectionRange ? rangeViewportRect(this.selectionRange) : null;
+		if (!rect) {
+			this.hide();
+			return false;
+		}
+		const hostRect = this.containerEl.parentElement?.getBoundingClientRect();
+		if (hostRect && (
+			rect.bottom <= hostRect.top
+			|| rect.top >= hostRect.bottom
+			|| rect.right <= hostRect.left
+			|| rect.left >= hostRect.right
+		)) {
+			this.hide();
+			return false;
+		}
+		const bounds = this.boundsResolver?.() ?? this.lastBounds;
+		if (!bounds) return true;
+		this.lastAnchorRect = this.fixed ? null : rect;
+		this.obstacleRect = rect;
+		this.lastBounds = bounds;
+		this.reposition(this.lastAnchorRect, bounds);
+		return true;
+	}
+
 	private stopWatching(): void {
 		const fn = this.unwatchGeometry;
 		this.unwatchGeometry = null;
 		if (fn) fn();
 		const win = this.containerEl.ownerDocument?.defaultView ?? window;
+		if (this.viewportRaf) {
+			win.cancelAnimationFrame(this.viewportRaf);
+			this.viewportRaf = 0;
+		}
 		if (this.avoidRaf) {
 			win.cancelAnimationFrame(this.avoidRaf);
 			this.avoidRaf = 0;
@@ -675,6 +821,27 @@ export class SelectionToolbar {
 			this.hide();
 		});
 
+		this.highlightBtn = this.scrollEl.createEl("button", {
+			cls: "unreader-selbar-btn unreader-selbar-highlight",
+			attr: {
+				type: "button",
+				"aria-label": "高亮选中文字",
+				title: "高亮",
+			},
+		});
+		setIcon(this.highlightBtn, "highlighter");
+		this.highlightChip = this.highlightBtn.createSpan({
+			cls: "unreader-selbar-highlight-chip",
+			attr: { "aria-hidden": "true" },
+		});
+		this.highlightChip.style.backgroundColor = highlightColorOf(this.pickedColor).replace(/[\d.]+\)$/, "1)");
+		this.highlightBtn.addEventListener("click", e => {
+			e.stopPropagation();
+			this.restoreSnapshotSelection();
+			if (this.snapshot) this.actions.onHighlight(this.pickedColor);
+			this.hide();
+		});
+
 		// 翻译入口常驻（UNagent 未装/未配时点击给指引，见 readerView.translateSelection）：
 		// 验收要求「入口可见但点击给出明确指引」，不能按可用性隐藏按钮。
 		// 唯一的显隐开关是用户在 AI 面板里关掉的 translateSelection（setTranslateEnabled）。
@@ -704,6 +871,9 @@ export class SelectionToolbar {
 				e.stopPropagation();
 				this.restoreSnapshotSelection();
 				this.pickedColor = color.name;
+				if (this.highlightChip) {
+					this.highlightChip.style.backgroundColor = highlightColorOf(color.name).replace(/[\d.]+\)$/, "1)");
+				}
 				if (this.snapshot) this.actions.onHighlight(color.name);
 				this.hide();
 			});
@@ -711,8 +881,15 @@ export class SelectionToolbar {
 
 		this.commentDivider = this.scrollEl.createDiv({ cls: "unreader-selbar-divider" });
 
-		const commentBtn = this.scrollEl.createDiv({ cls: "unreader-selbar-btn", attr: { "aria-label": "高亮并添加评论" } });
-		setIcon(commentBtn, "message-square-text");
+		const commentBtn = this.scrollEl.createEl("button", {
+			cls: "unreader-selbar-btn unreader-selbar-comment-entry",
+			attr: {
+				type: "button",
+				"aria-label": "批注",
+				title: "批注",
+			},
+		});
+		setIcon(commentBtn, "message-square-plus");
 		commentBtn.addEventListener("click", e => {
 			e.stopPropagation();
 			this.openCommentEditor();
@@ -761,43 +938,48 @@ export class SelectionToolbar {
 		this.commentWrap = this.containerEl.createDiv({ cls: "unreader-selbar-comment" });
 		this.commentWrap.hide();
 
-		// 背板：盖住正文（点击 = 取消），点击事件见下方 wiring
-		const scrim = this.containerEl.createDiv({ cls: "unreader-comment-scrim" });
-		scrim.addEventListener("pointerdown", e => {
-			e.stopPropagation();
-			e.preventDefault();
-			this.hide();
-		});
-
-		// 弹框的标题行：说清「在给什么写评论」，右侧关闭键与「取消」等价
+		// 与 UNagent 同一套批注面板：标题行 + 输入区。保存/关闭都在标题行，
+		// 不再展示原文引用，也不再有底部取消/保存栏。
 		const head = this.commentWrap.createDiv({ cls: "unreader-comment-head" });
-		this.commentTitle = head.createDiv({ cls: "unreader-comment-title", text: "添加评论" });
-		const dialogCloseBtn = head.createDiv({ cls: "unreader-comment-close", attr: { "aria-label": "关闭" } });
+		const heading = head.createDiv({ cls: "unreader-comment-heading" });
+		const headingIcon = heading.createSpan({ cls: "unreader-comment-heading-icon", attr: { "aria-hidden": "true" } });
+		setIcon(headingIcon, "message-square");
+		this.commentTitle = heading.createDiv({ cls: "unreader-comment-title", text: "批注" });
+		const actions = head.createDiv({ cls: "unreader-comment-actions" });
+		const saveBtn = actions.createEl("button", {
+			cls: "unreader-comment-action unreader-comment-save",
+			attr: { type: "button", "aria-label": "保存批注", title: "保存" },
+		});
+		setIcon(saveBtn, "check");
+		saveBtn.addEventListener("click", e => {
+			e.stopPropagation();
+			this.submitComment();
+		});
+		const dialogCloseBtn = actions.createEl("button", {
+			cls: "unreader-comment-action unreader-comment-close",
+			attr: { type: "button", "aria-label": "关闭", title: "关闭" },
+		});
 		setIcon(dialogCloseBtn, "x");
 		dialogCloseBtn.addEventListener("click", e => {
 			e.stopPropagation();
 			this.hide();
 		});
-		this.commentQuote = this.commentWrap.createDiv({ cls: "unreader-comment-quote" });
 
 		const ta = this.commentWrap.createEl("textarea", {
 			cls: "unreader-hl-pop-comment",
-			attr: { placeholder: "写下评论，将与高亮一同保存…" },
+			attr: {
+				placeholder: "写下你的批注…",
+				"aria-label": "批注内容",
+			},
 		});
 		this.commentInput = ta;
 		ta.addEventListener("keydown", e => {
 			e.stopPropagation();
 			if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) this.submitComment();
-		});
-
-		const row = this.commentWrap.createDiv({ cls: "unreader-hl-pop-comment-row" });
-		row.createEl("button", { text: "取消" }).addEventListener("click", e => {
-			e.stopPropagation();
-			this.hide();
-		});
-		row.createEl("button", { text: "保存", cls: "mod-cta" }).addEventListener("click", e => {
-			e.stopPropagation();
-			this.submitComment();
+			if (e.key === "Escape") {
+				e.preventDefault();
+				this.hide();
+			}
 		});
 
 		// 重复 render 时把「评论按钮显隐」的既有状态补回来（render 只由构造函数调用，
@@ -813,11 +995,12 @@ export class SelectionToolbar {
 		// 评论编辑卡仍用原来的键盘避让定位；它独立浮在正文上，阅读工具轨恢复原状。
 		this.syncRailMount();
 		this.notifyVisibility();
-		// 弹框态：容器退成透明的定位盒，内容 = 背板 + 评论卡片（样式见 styles.css 第 6 节）
+		// 批注态：桌面上容器本身就是 320px 浮层，手机上则是全宽底部 sheet。
 		this.containerEl.addClass("is-comment-open");
-		// 标题与原文：选中文字就是这次标注的对象（背板压暗正文后，这一行是唯一的位置锚点）
-		this.commentTitle.setText("添加评论");
-		this.commentQuote.setText(this.snapshot?.text ?? "");
+		this.containerEl.setAttribute("role", "dialog");
+		this.containerEl.setAttribute("aria-label", "批注");
+		this.commentTitle.setText("批注");
+		this.syncCommentPresentation();
 		this.commentWrap.show();
 		this.barRow.addClass("is-hidden");
 		// 先在「展开态 + 当前 bounds」下排一次（reposition 内会读 offsetHeight 强制布局，尺寸已就绪），
@@ -830,44 +1013,40 @@ export class SelectionToolbar {
 			this.commentInput.focus();
 		});
 		this.watchGeometry();
+		this.bindViewportEvents();
 		window.setTimeout(() => this.commentInput.focus(), 30);
 	}
 
-	/** 可用高度装不下整张评论卡片时（手机横屏、iPad 分屏 + 键盘）压缩输入区，
-	 *  而不是把「保存 / 取消」按钮行沉到键盘下面。桌面端可用高度充裕 → 值恒为 CSS 上限。
-	 *
-	 *  2026-09-20 这一格变成**弹框卡片**（标题行 + 引用行 + 输入区 + 按钮行）之后，
-	 *  「非输入区高度」必须把新增的标题行与引用行一起量进去；实在装不下时先让引用行退场。
-	 *
-	 *  口径与 `HighlightPopover.fitCommentHeight` **逐字同源**（`test:comment-mobile` 同一套
-	 *  断言同时覆盖两处），改一处必须同步改另一处。 */
+	private syncCommentPresentation(): void {
+		const doc = this.containerEl.ownerDocument;
+		const phone = isPhoneSheet(doc);
+		this.containerEl.toggleClass("is-phone-sheet", phone);
+		this.containerEl.toggleClass("is-keyboard-open", phone && keyboardOpen(doc));
+		if (this.commentInput) {
+			this.commentInput.rows = phone ? 1 : 4;
+			this.commentInput.placeholder = "写下你的批注…";
+		}
+	}
+
+	/**
+	 * 与 UNagent 的批注面板同口径：标题行固定，textarea 吃掉剩余高度。
+	 * 手机键盘把可用区压得很矮时只压缩输入区，标题行的保存/关闭永远不沉到键盘下。
+	 * 口径与 HighlightPopover.fitCommentHeight 同步。
+	 */
 	private fitCommentHeight(available: number): void {
-		const rowH = this.commentWrap.querySelector<HTMLElement>(".unreader-hl-pop-comment-row")?.offsetHeight ?? 32;
-		const headH = this.commentWrap.querySelector<HTMLElement>(".unreader-comment-head")?.offsetHeight ?? 22;
-		const quoteH = this.commentWrap.querySelector<HTMLElement>(".unreader-comment-quote")?.offsetHeight ?? 0;
-		// 极窄可用区（实测 ~172px：手机横屏 / iPad 分屏 + 键盘）：卡片自己的固定开销
-		// （标题行 + 引用行 + 按钮行 + 内边距与行距）就要吃掉 ~150px，硬压输入区只会把按钮行
-		// 顶到键盘下面。所以先让**引用行退场**——它只是「别写错地方」的锚点，输入框与按钮行
-		// 才是必须留住的（`is-tight` 同时把内边距与行距收一档，见 styles.css 第 6 节）。
-		const tight = available < 240;
-		this.commentWrap.toggleClass("is-tight", tight);
-		// 卡片上下 padding(12+12) + 三段 10px 行距 + 上下 16px 余量；紧凑档 = padding(10+10)
-		// + 两段 8px 行距 + 16px 余量。
-		const chrome = rowH + headH + (tight ? 0 : quoteH) + (tight ? 58 : 70);
-		const next = Math.max(44, Math.min(200, Math.floor(available - chrome)));
-		// min/max 必须一起写：CSS 给的 min-height(88px) 在 min > max 时会**反过来压过**内联
-		// max-height（CSS 的 min/max 冲突规则），只写 max-height 的实现在极窄档压不下去
-		// （实测卡片 213px > 可用 172px，按钮行照旧被裁）。
-		this.commentInput.style.minHeight = `${Math.min(next, 88)}px`;
+		const phone = this.containerEl.hasClass("is-phone-sheet");
+		const headH = this.commentWrap.querySelector<HTMLElement>(".unreader-comment-head")?.offsetHeight
+			?? (phone ? 44 : 32);
+		const chrome = headH + (phone ? 14 : 20);
+		const next = Math.max(44, Math.min(phone ? 240 : 200, Math.floor(available - chrome)));
+		this.commentInput.style.minHeight = `${phone ? 0 : Math.min(next, 96)}px`;
 		this.commentInput.style.maxHeight = `${next}px`;
 	}
 
-	/** 清掉 `fitCommentHeight` 写下的内联尺寸与紧凑档标记（收起 / 重投编辑态时都要回到 CSS 口径）。
-	 *  与它配对，别只清 max-height：留下 `is-tight` 会让下一次展开少一行引用。 */
+	/** 清掉 `fitCommentHeight` 写下的内联尺寸（收起 / 重投编辑态时回到 CSS 口径）。 */
 	private resetCommentMetrics(): void {
 		this.commentInput?.style.removeProperty("min-height");
 		this.commentInput?.style.removeProperty("max-height");
-		this.commentWrap?.removeClass("is-tight");
 	}
 
 	/**
@@ -895,31 +1074,56 @@ export class SelectionToolbar {
 		void this.containerEl.offsetHeight;
 		let tw = this.containerEl.offsetWidth || 240;
 		let th = this.containerEl.offsetHeight || 44;
+		const doc = this.containerEl.ownerDocument;
+		const phone = isPhoneSheet(doc);
+		const host = this.containerEl.parentElement;
+		const layoutBounds = this.commentOpen && phone && avoidOcclusionEnabled()
+			? phoneSheetBounds(host, bounds)
+			: bounds;
 		if (this.commentOpen) {
-			this.fitCommentHeight(bounds.height);
+			this.fitCommentHeight(layoutBounds.height);
 			th = this.containerEl.offsetHeight || th;
 			tw = this.containerEl.offsetWidth || tw;
 		}
 		this.containerEl.removeClass("is-measuring");
-		// 固定模式：忽略锚点，正文区底部居中。
-		// 「避开键盘 / 键盘上方原生栏」不再是这里的 bottomInset，而是由 bounds 本身就是
-		// 可用矩形来保证（readerView 注入的 boundsResolver 已把高度裁到可用区底边）——
-		// 一份口径只留一个来源，避免两处各减一次。
-		//
-		// ⚠️ **评论弹框态照旧走同一套定位**（2026-09-20 改成弹框时特意没动它）：弹框只是
-		// 换了 `--ur-` 那套「面 / 圆角 / 投影 + 背板」，落点仍是「贴正文区底边」。
-		// 为什么不学 Obsidian 弹窗那样居中：UNmemos 的编辑器注释写得很直白 ——
-		// 「avoids the visual 'jump' of a centered modal and keeps the input box where
-		// the user expects it」（`UNmemos/src/styles.css` 的 `.memos-editor-is-expanded`
-		// 段），同一套设计体系里「原地/锚点定位」是刻意的选择。另外居中会立刻推翻三条
-		// 既有回归契约（`test:comment-mobile` 的「精确贴回可用区底边 −8px」「极窄可用区
-		// 整框落在可用区之上」「桌面档精确贴回 −8px」），而键盘避让的判据本身就是基于
-		// 「贴可用区底边」推导的。
-		const placed = placeFloating(anchorRect, { width: tw, height: th }, bounds, {
-			margin: opts?.edgeMargin ?? 8,
-			gap: 8,
-			vertical: this.fixed ? "bottom" : "center",
-		});
+		const anchor = localAnchor(anchorRect, host);
+		let placed;
+		if (this.commentOpen) {
+			this.syncCommentPresentation();
+			if (phone) {
+				// 手机批注：全宽贴底 sheet。宽度跟可用区走，位置贴住键盘上沿；
+				// 底部安全区由 CSS 的 padding + ::after 底面承担。
+				const width = Math.max(0, layoutBounds.width);
+				this.containerEl.style.width = `${width}px`;
+				placed = {
+					left: layoutBounds.left ?? 0,
+					top: (layoutBounds.top ?? 0) + Math.max(0, layoutBounds.height - th),
+					origin: "center bottom",
+				};
+			} else {
+				this.containerEl.style.removeProperty("width");
+				placed = placeAnchoredPanel(anchor, { width: tw, height: th }, bounds, {
+					gap: 8,
+					margin: 8,
+				});
+			}
+		} else if (this.fixed) {
+			this.containerEl.style.removeProperty("width");
+			placed = placeFloating(anchorRect, { width: tw, height: th }, bounds, {
+				margin: opts?.edgeMargin ?? 8,
+				gap: 8,
+				vertical: "bottom",
+			});
+		} else {
+			this.containerEl.style.removeProperty("width");
+			placed = anchor
+				? placeAnchoredCapsule(anchor, { width: tw, height: th }, bounds, { phone })
+				: placeFloating(anchorRect, { width: tw, height: th }, bounds, {
+					margin: opts?.edgeMargin ?? 8,
+					gap: 8,
+					vertical: "center",
+				});
+		}
 		const left = placed.left;
 		let top = placed.top;
 		const origin = placed.origin;
@@ -935,7 +1139,7 @@ export class SelectionToolbar {
 		//   ③ 可用区底边**就是**那条栏的顶边（差 >1.5px 说明定住底边的是容器 / 键盘，
 		//      不是那条栏，此时贴死没有对象）。
 		// 阴性对照 `?break=snap` 注回旧行为（恒留 8px）⇒ S 档「0 间隙」那条必须变红。
-		if (this.snapToHardBottom && !snapBottomBreak()) {
+		if (this.fixed && this.snapToHardBottom && !snapBottomBreak()) {
 			const hard = hardBottomEdge(this.containerEl.ownerDocument ?? document);
 			if (hard != null) {
 				// 换算口径：`bounds` 是**宿主本地坐标**（原点 = 宿主 box 左上），
@@ -949,7 +1153,7 @@ export class SelectionToolbar {
 		}
 		// 压字避让：**相交才让**（见 liftOffSelection）。不相交时 top 原值返回，
 		// 既有的「贴回可用区底边 / 与官方栏重合」断言因此逐像素不变。
-		top = this.liftOffSelection(left, top, tw, th);
+		if (this.fixed) top = this.liftOffSelection(left, top, tw, th);
 		this.containerEl.style.left = `${left}px`;
 		this.containerEl.style.top = `${top}px`;
 		this.containerEl.style.transformOrigin = origin;
@@ -1052,6 +1256,11 @@ export class SelectionToolbar {
 		this.obstacleRect = obstacleRect ?? null;
 		this.commentOpen = false;
 		this.containerEl.removeClass("is-comment-open");
+		this.containerEl.removeClass("is-phone-sheet");
+		this.containerEl.removeClass("is-keyboard-open");
+		this.containerEl.removeAttribute("role");
+		this.containerEl.removeAttribute("aria-label");
+		this.containerEl.style.removeProperty("width");
 		// 只有「订阅之后不会马上重建」时才退订（阅读器非评论态：不再跟随几何）。
 		// md 侧（repositionAlways）下面会 watchGeometry 复用同一份订阅 —— 那里每 ~120ms
 		// 被 showFor 调一次，先摘后建等于每次拖动都重建 ResizeObserver/MutationObserver
@@ -1060,7 +1269,6 @@ export class SelectionToolbar {
 		this.pickedColor = "yellow";
 		this.commentInput.value = "";
 		this.resetCommentMetrics();
-		this.commentQuote.setText("");
 		this.commentWrap.hide();
 		this.barRow.removeClass("is-hidden");
 
@@ -1070,7 +1278,8 @@ export class SelectionToolbar {
 		this.reposition(this.lastAnchorRect, fresh);
 		// md 侧（repositionAlways）：键盘动画 / 原生栏迟到期间工具条跟着重排，
 		// 否则 capture 那一刻的 bounds 会把它钉在旧位置。hide() 里统一退订。
-		if (this.repositionAlways) this.watchGeometry();
+		if (this.repositionAlways || !this.fixed) this.watchGeometry();
+		if (!this.fixed) this.bindViewportEvents();
 		this.notifyVisibility();
 		this.refreshScrollHint();
 	}
@@ -1094,7 +1303,7 @@ export class SelectionToolbar {
 		this.refreshScrollHint();
 	}
 
-	/** 「高亮并添加评论」按钮显隐开关。**md 阅读模式必须关掉**：那里的高亮直接落成
+	/** 「批注」按钮显隐开关。**md 阅读模式必须关掉**：那里的高亮直接落成
 	 *  官方 `==` 语法、没有旁车笔记，评论无处安放。连同它前面的分隔线一起收起，
 	 *  避免留下一根孤零零的竖线（与 setTranslateEnabled 同款口径）。 */
 	setCommentEnabled(enabled: boolean): void {
@@ -1220,16 +1429,21 @@ export class SelectionToolbar {
 		this.lastBounds = null;
 		this.commentOpen = false;
 		this.containerEl.removeClass("is-comment-open");
+		this.containerEl.removeClass("is-phone-sheet");
+		this.containerEl.removeClass("is-keyboard-open");
+		this.containerEl.removeAttribute("role");
+		this.containerEl.removeAttribute("aria-label");
 		this.stopWatching();
+		this.unbindViewportEvents();
 		if (this.commentInput) {
 			this.commentInput.value = "";
 			this.resetCommentMetrics();
 		}
-		this.commentQuote?.setText("");
 		this.commentWrap?.hide();
 		this.barRow?.removeClass("is-hidden");
 		this.containerEl.removeClass("is-visible");
 		this.containerEl.style.removeProperty("transform-origin");
+		this.containerEl.style.removeProperty("width");
 		this.notifyVisibility();
 	}
 

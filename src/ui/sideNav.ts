@@ -63,6 +63,7 @@ export class SideNav {
 	private hostPanelOpen = false;
 	private modalOpen = false;
 	private modalObserver: MutationObserver | null = null;
+	private pinStorageKey: string | null = null;
 
 	constructor() {
 		this.navEl = createDiv();
@@ -197,14 +198,31 @@ export class SideNav {
 		this.modalObserver.observe(doc.body, { childList: true });
 	}
 
+	/** 各宿主可指定自己的钉住偏好键；组件内部仍只有一套读写实现。 */
+	setPinStorageKey(key: string | null): void {
+		this.pinStorageKey = key;
+		if (!key) return;
+		try {
+			if (window.localStorage.getItem(key) === "1") this.setActionsPinned(true);
+		} catch { /* 隐私模式/配额满：只丢本机钉住偏好 */ }
+	}
+
 	/** 在功能按钮排中添加一枚图标按钮。 */
 	addIconButton(icon: string, label: string, onClick: () => void): HTMLElement {
 		const btn = createDiv();
 		btn.className = "unreader-nav-action";
 		btn.setAttribute("aria-label", label);
 		btn.setAttribute("title", label);
+		btn.setAttribute("role", "button");
+		btn.tabIndex = 0;
 		setIcon(btn, icon);
 		btn.addEventListener("click", e => {
+			e.stopPropagation();
+			onClick();
+		});
+		btn.addEventListener("keydown", e => {
+			if (e.key !== "Enter" && e.key !== " ") return;
+			e.preventDefault();
 			e.stopPropagation();
 			onClick();
 		});
@@ -240,6 +258,7 @@ export class SideNav {
 	setCustomButtons(
 		buttons: Array<{ id: string; commandId: string; label: string; icon: string }>,
 		onRun: (commandId: string) => void,
+		commandExists?: (commandId: string) => boolean,
 	): void {
 		this.customWrap?.remove();
 		this.customWrap = null;
@@ -248,16 +267,31 @@ export class SideNav {
 		wrap.createDiv({ cls: "unreader-nav-sep" });
 		const group = wrap.createDiv({ cls: "unreader-nav-custom" });
 		for (const b of buttons) {
+			const exists = commandExists ? commandExists(b.commandId) : true;
+			const label = b.label || b.commandId;
 			const btn = group.createDiv({
-				cls: "unreader-nav-action is-custom",
-				attr: { "aria-label": b.label || b.commandId, title: b.label || b.commandId },
+				cls: `unreader-nav-action is-custom${exists ? "" : " is-disabled"}`,
+				attr: {
+					"aria-label": exists ? label : `${label}（命令不可用）`,
+					title: exists ? label : `命令不可用：${b.commandId}`,
+					"aria-disabled": exists ? "false" : "true",
+					role: "button",
+					tabindex: exists ? "0" : "-1",
+				},
 			});
 			setIcon(btn, b.icon || "zap");
 			// 取不到的新 lucide 图标名 setIcon 会静默留白：用通用图标兜底，避免空白圆钮
 			if (!btn.querySelector("svg")) setIcon(btn, "zap");
 			btn.addEventListener("click", e => {
 				e.stopPropagation();
+				if (!exists) return;
 				onRun(b.commandId);
+			});
+			btn.addEventListener("keydown", e => {
+				if (e.key !== "Enter" && e.key !== " ") return;
+				e.preventDefault();
+				e.stopPropagation();
+				if (exists) onRun(b.commandId);
 			});
 		}
 		this.customWrap = wrap;
@@ -281,6 +315,12 @@ export class SideNav {
 		if (this.actionsEl.hasClass("is-pinned") === pinned) return;
 		this.actionsEl.toggleClass("is-pinned", pinned);
 		this.actionsEl.toggleClass("is-pinned-active", pinned);
+		if (this.pinStorageKey) {
+			try {
+				if (pinned) window.localStorage.setItem(this.pinStorageKey, "1");
+				else window.localStorage.removeItem(this.pinStorageKey);
+			} catch { /* 只丢本机偏好 */ }
+		}
 		try {
 			this.pinTrigger.empty();
 			setIcon(this.pinTrigger, pinned ? "pin-off" : "pin");

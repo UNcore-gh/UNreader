@@ -11,14 +11,14 @@ function scopeOf(element: HTMLElement): HTMLElement {
 }
 
 /** 同一个阅读界面只保留一个操作浮窗；刷新同一面板不会把它关掉。 */
-export function openFloatingPanel(element: HTMLElement, close: () => void): void {
+export function openFloatingPanel(element: HTMLElement, close: () => void, trigger?: HTMLElement): void {
  element.classList.add("unreader-floating-panel");
  const scope = scopeOf(element);
  const previous = activePanels.get(scope);
  if (previous?.element === element) return;
  const doc = element.ownerDocument;
  const onKey = (event: KeyboardEvent) => {
-  if (event.key !== "Escape" || event.defaultPrevented || hasCoreModal(doc)) return;
+  if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || hasCoreModal(doc)) return;
   const target = event.target as Node | null;
   if (!target || !scope.contains(target)) return;
   event.preventDefault();
@@ -27,7 +27,7 @@ export function openFloatingPanel(element: HTMLElement, close: () => void): void
  };
  const onPointerDown = (event: PointerEvent) => {
   const target = event.target as HTMLElement | null;
-  if (!target?.nodeType || element.contains(target)) return;
+  if (!target?.nodeType || element.contains(target) || trigger?.contains(target)) return;
   // 工具栏按钮由各自 click 决定切换；子级原生菜单/模态框属于当前操作。
   if (target.closest?.(".unreader-actions, .unreader-selection-toolbar, .modal-container, .menu")) return;
   close();

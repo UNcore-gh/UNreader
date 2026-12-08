@@ -3,15 +3,17 @@ import { withSystemLanguage } from "../core/aiTasks";
 import { openFloatingPanel, closeFloatingPanel, dismissFloatingPanel } from "./floatingPanel";
 import { setSelectionChromeHidden } from "./selectionChrome";
 import { MobileSelectionInteractionController, domSelectionSnapshot } from "./mobileSelectionInteraction";
-import { notifyPopoverGeometryChanged, subscribePopoverGeometry, alignContentPopover } from "./growingPopover";
+import { notifyPopoverGeometryChanged, subscribePopoverGeometry, alignContentPopover, placeGrowingPopover, resetPopoverPlacement, watchGrowingPopover } from "./growingPopover";
 import { AI_ICON_NAME } from "./aiIcon";
 import { HoverPopover, ItemView, WorkspaceLeaf, TFile, Notice, setIcon, debounce, ViewStateResult, Platform, MarkdownRenderer } from "obsidian";
 import type UNreaderPlugin from "../main";
-import { EngineAdapter, RelocateInfo, RawFoliateView, styleFootnoteView, NavEntryModel, backDebugOn, FrameSwipeInfo, type BookOpenTarget } from "../core/engineAdapter";
+import { EngineAdapter, RelocateInfo, RawFoliateView, styleFootnoteView, NavEntryModel, backDebugOn, type BookOpenTarget, type ExternalAnnotationItem } from "../core/engineAdapter";
 import { createVaultResourceResolver, getBookshelfEntries, isHtmlBookFile, isReaderBookFile, readBookFileWithBuffer, sortBookshelfEntries, type OpenedBookFile } from "../core/bookService";
+import { COMMENT_MARKER_CLASS } from "../core/highlightCommentMarker";
 import { isBookExtEnabled, isRssFormatEnabled, filterSidePanelModes } from "../core/readableFormats";
 import { loadBookPreview } from "../core/bookPreview";
 import { createFeedThumbResolver, createNoteThumbResolver } from "../core/cardThumbSources";
+import { shotResourceUrl } from "../core/pdfShots";
 import { resolveNoteExcerpt } from "../core/noteExcerpt";
 import { makeHtmlBook } from "../core/htmlBook";
 import { ProgressCursor } from "../core/progressCursor";
@@ -110,7 +112,6 @@ import { AIPanel, type AiResultCard } from "./aiPanel";
 import { detectUnagent, translateViaUnagent, unagentGuidance, openUnagentSelectionChat } from "../core/unagentBridge";
 import { HighlightPopover } from "./highlightPopover";
 import { AnnotationsPanel } from "./annotationsPanel";
-import { BookmarkModal } from "./bookmarkModal";
 import { PodcastSleepModal } from "./podcastSleepModal";
 import { PodcastSeekModal } from "./podcastSeekModal";
 import { BackgroundImageModal, type BackgroundImagePick } from "./backgroundImageModal";
@@ -125,7 +126,9 @@ import { scheduleBottomBandDiag, cancelBottomBandDiag } from "./bottomBandDiag";
 import { clampHeightToUsable, bottomBarOverlap, usableBottom } from "./keyboardInset";
 import type { Bounds } from "./floatingPlacement";
 import { idleYield } from "../core/idle";
-import { resolveRailBounds, RAIL_FREEZE_MS } from "./railBounds";
+import { resolveRailBounds, RAIL_FREEZE_MS, MIN_RAIL_INSET } from "./railBounds";
+import { searchExcerpt } from "./readerSearch";
+import { nextNormalChromeTapAction } from "./chromeTap";
 
 export const VIEW_TYPE_UNREADER = "unreader-view";
 
@@ -152,7 +155,16 @@ interface PendingSelection {
 	text: string
 	cfi: string | null
 	rect: DOMRect
+	/** 选区在**宿主窗口**里的可视矩形（已补 iframe 偏移），供三方插件定位。 */
+	rects?: ReaderSelectionRect[]
 	at: number
+}
+
+export interface ReaderSelectionRect {
+	left: number
+	top: number
+	right: number
+	bottom: number
 }
 
 /** 开放接口的返回结构：三方插件（UNagent/UNmemos 等）经
@@ -172,6 +184,8 @@ export interface ReaderSelectionInfo {
 	bookName: string
 	/** 章节标题（可空） */
 	chapter: string | null
+	/** 选区在宿主窗口里的可视矩形；旧版本没有这个字段。 */
+	rects?: ReaderSelectionRect[]
 }
 
 export class UNreaderView extends ItemView {
@@ -197,6 +211,11 @@ export class UNreaderView extends ItemView {
 	private readerSelectionHandoffAbort: AbortController | null = null;
 	private translationSource: string | null = null;
 	private highlightPopover!: HighlightPopover;
+	/** 左缘功能轨「选区模式」的两个持有者（划词工具条 / 高亮编辑工具条）：
+	 *  任一条在轨内就保持展开 —— 两条不能互相把对方的功能轨关掉。
+	 *  （高亮工具条收起会上报 rail=false，划词工具条可能还开着。） */
+	private toolbarInRail = false;
+	private popoverInRail = false;
 	private annotationsPanel!: AnnotationsPanel;
 	/** 侧边栏（标注抽屉）上次关闭时停留的**选内容页**：功能轨合并后的侧边栏开关在重开时
 	 *  恢复到它。会话级状态，不写设置 —— 只服务同一次视图生命周期里的开→关→开往返。
@@ -291,7 +310,12 @@ export class UNreaderView extends ItemView {
 	/** 最近一次有效选区的快照（快捷键消费方兜底用）：选中即写入，即使后续
 	 *  瞬时清空选区（如热键触发时焦点归还宿主、iframe 选区塌陷触发的空
 	 *  selection 事件）也不会立刻丢失，10s 新鲜度窗口内对外仍可读到。 */
-	private lastExcerpt: { text: string; cfi: string | null; at: number } | null = null;
+	private lastExcerpt: {
+		text: string;
+		cfi: string | null;
+		at: number;
+		rects?: ReaderSelectionRect[];
+	} | null = null;
 	private static readonly EXCERPT_TTL = 10_000;
 
 	// 主文档选区镜像：把 iframe 内的选区同步到一个隐藏元素，让「选中后按快捷键」
@@ -341,6 +365,8 @@ export class UNreaderView extends ItemView {
 	/** Feed 专属：在系统默认浏览器打开当前文章原文（正文里不再注入这条链接） */
 	private railOriginalBtn: HTMLElement | null = null;
 	/** Feed 专属：收藏（星标）当前文章；书源下由 CSS 收走（`is-feed-only-control`） */
+	private railBookmarkBtn: HTMLElement | null = null;
+	private closeBookmarkInput: (() => void) | null = null;
 	private railStarBtn: HTMLElement | null = null;
 	/** Feed 专属：把当前文章（必要时先抓全文）另存为一篇 Obsidian 笔记 */
 	private railSaveNoteBtn: HTMLElement | null = null;
@@ -410,7 +436,7 @@ export class UNreaderView extends ItemView {
 	private searchStatusEl: HTMLElement | null = null;
 	private searchListEl: HTMLElement | null = null;
 	private searchCountEl: HTMLElement | null = null;
-	private searchMatches: { index: number; matchIndex: number; cfi: string; label: string; pre: string; match: string; post: string }[] = [];
+	private searchMatches: { index: number; matchIndex: number; cfi: string; label: string; pre: string; match: string; post: string; jump?: () => void }[] = [];
 	private searchToken: { aborted: boolean } | null = null;
 	private searchDebounceTimer: number | null = null;
 	private searchPointer = -1;
@@ -496,6 +522,12 @@ export class UNreaderView extends ItemView {
 		};
 	}
 
+	private openAnnotationPanel(anchor: string): void {
+		const context = this.getNativeSidebarContext();
+		if (!context) return;
+		void this.plugin.openAnnotationInNativeSidebar(context.key, anchor);
+	}
+
 	private jumpToAnnotation(anchor: string, textHint?: string): void {
 		if (anchor.startsWith("audio:")) {
 			const seconds = Number(anchor.slice("audio:".length));
@@ -556,6 +588,30 @@ export class UNreaderView extends ItemView {
 		}
 	}
 
+	/** 开放接口：三方插件（UNagent bot）把**草稿批注**交给引擎在 iframe 内画装饰。
+	 *
+	 *  宿主在 iframe 外既拿不到章节 Range、也注不进 frame 样式，所以「批注行底色 +
+	 *  数字角标」只能由引擎画；宿主只递「哪几条、指向哪段文字」。整份替换，传空数组
+	 *  即清空。**不落盘、不进 UNreader 自己的标注列表**（bot 批注是发给 AI 的草稿）。
+	 *
+	 *  翻页/重排/换主题后引擎会按章自动重放 —— 宿主不需要跟着重推。 */
+	setExternalAnnotations(items: readonly ExternalAnnotationItem[]): void {
+		const source = this.getReaderSource();
+		const sourcePath = source
+			? (source.kind === "book" ? source.filePath : `feed://${source.feedId}/${source.entryId}`)
+			: null;
+		// 只留属于当前内容的条目：换书后旧书的批注绝不能画到新书上。
+		const scoped = sourcePath
+			? items.filter(item => !item.sourcePath || item.sourcePath === sourcePath)
+			: [];
+		this.adapter.setExternalAnnotations(scoped);
+	}
+
+	/** 某条外部批注此刻在宿主坐标系里的矩形（面板定位用）；未渲染时返回空表。 */
+	getExternalAnnotationRects(id: string): { left: number; top: number; right: number; bottom: number }[] {
+		return this.adapter.getExternalAnnotationRects(id);
+	}
+
 	/** 开放接口：书内当前选区（三方插件经插件对象调用，见 main.ts getReaderSelection）。
 	 * 返回最近一次有效选区（点掉选区/切换章节时清除）；阅读器无选区返回 null。 */
 	getSelectionForExternal(): ReaderSelectionInfo | null {
@@ -566,6 +622,7 @@ export class UNreaderView extends ItemView {
 		// 脚注气泡内的选区优先：与正文选区同等递出，三方插件行为一致
 		const bubbleText = this.footnoteBubbleSelection();
 		if (bubbleText) {
+			const bubbleRects = this.hostSelectionRects();
 			return {
 				text: bubbleText,
 				cfi: null,
@@ -573,12 +630,13 @@ export class UNreaderView extends ItemView {
 					bookPath: sourcePath,
 					bookName: sourceName,
 				chapter: this.lastRelocate?.sectionLabel ?? null,
+				...(bubbleRects.length ? { rects: bubbleRects } : {}),
 			};
 		}
 		const ps = this.pendingSelection;
 		if (ps?.text) {
 			// 命中活选区：同步刷新快照，供其后的空选区事件兜底
-			this.lastExcerpt = { text: ps.text, cfi: ps.cfi, at: ps.at };
+			this.lastExcerpt = { text: ps.text, cfi: ps.cfi, rects: ps.rects, at: ps.at };
 			return {
 				text: ps.text,
 				cfi: ps.cfi,
@@ -586,6 +644,7 @@ export class UNreaderView extends ItemView {
 					bookPath: sourcePath,
 					bookName: sourceName,
 				chapter: ps.cfi ? this.adapter.getChapterLabelForCfi(ps.cfi) : null,
+				...(ps.rects?.length ? { rects: ps.rects } : {}),
 			};
 		}
 		// 活选区刚被清空（焦点归还宿主/iframe 选区塌陷）时的兜底：
@@ -599,9 +658,21 @@ export class UNreaderView extends ItemView {
 					bookPath: sourcePath,
 					bookName: sourceName,
 				chapter: le.cfi ? this.adapter.getChapterLabelForCfi(le.cfi) : null,
+				...(le.rects?.length ? { rects: le.rects } : {}),
 			};
 		}
 		return null;
+	}
+
+	/** 宿主文档里当前选区（脚注气泡）的矩形。 */
+	private hostSelectionRects(): ReaderSelectionRect[] {
+		try {
+			const sel = window.getSelection();
+			if (!sel || sel.rangeCount < 1) return [];
+			return this.selectionRects(sel.getRangeAt(0), document);
+		} catch {
+			return [];
+		}
 	}
 
 	/** 脚注气泡内的宿主选区文字；无有效选区返回 null */
@@ -719,6 +790,7 @@ export class UNreaderView extends ItemView {
 	}
 
 	private applyReaderSource(source: ReaderSource): void {
+		this.closeBookmarkInput?.();
 		this.mobileSelection.end(true);
 		const nextKey = this.sourceKey(source);
 		if (nextKey) this.beginNativeSidebarSourceLoad(nextKey);
@@ -1081,7 +1153,6 @@ export class UNreaderView extends ItemView {
 		// 取消未落地的底部带取数（延迟 460ms，视图已关时它只会污染下一个视图的日志）
 		cancelBottomBandDiag();
 		this.releaseNativeNav();
-		this.setSystemStatusBarVisible(true);
 		// 立即写盘（不去抖）：视图关掉之后去抖里的那次写很可能赶不上（退出应用 /
 		// 移动端进程被回收），而它承载的是用户最后几分钟的阅读位置。
 		this.flushPosition(true);
@@ -1600,10 +1671,11 @@ export class UNreaderView extends ItemView {
 			cls: "unreader-podcast-control",
 		});
 		paintIcon(mark, "bookmark", "star");
+		mark.setAttribute("aria-expanded", "false");
 		mark.setAttribute("aria-label", "标记当前时间点");
 		mark.addEventListener("click", e => {
 			e.stopPropagation();
-			void this.addPodcastBookmark();
+			this.addPodcastBookmark(mark);
 		});
 
 		const download = this.podcastDownloadBtn = leftGroup.createEl("button", {
@@ -1827,7 +1899,7 @@ export class UNreaderView extends ItemView {
 		this.syncPodcastSleepButton();
 	}
 
-	private addPodcastBookmark(): void {
+	private addPodcastBookmark(button: HTMLElement): void {
 		const ref = this.podcastBarRef;
 		const audio = this.podcastAudioEl;
 		const entry = this.currentFeedEntry;
@@ -1839,7 +1911,8 @@ export class UNreaderView extends ItemView {
 		}
 		const timeLabel = this.formatPodcastTime(seconds);
 		const fallbackLabel = sanitizeBookmarkLabel(`${entry.title || "播客"} · ${timeLabel}`);
-		new BookmarkModal(this.app, label => {
+		this.toggleBookmarkInput(button, "标注 " + timeLabel, label => {
+			if (this.podcastBarRef !== ref) return;
 			const finalLabel = sanitizeBookmarkLabel(label) || fallbackLabel;
 			this.annotations.bookmarks.push({
 				id: this.nextAnnotationId(),
@@ -1851,11 +1924,7 @@ export class UNreaderView extends ItemView {
 				this.syncAnnotationViews();
 				new Notice(`已标注 ${timeLabel}`);
 			});
-		}, {
-			title: "标注播客时间点",
-			description: `给 ${timeLabel} 写一句备注，保存后会出现在书签与高亮面板。`,
-			placeholder: "例如：这里讲到关键结论",
-		}).open();
+		});
 	}
 
 	private jumpPodcastTo(seconds: number): void {
@@ -2445,7 +2514,7 @@ export class UNreaderView extends ItemView {
 		setIcon(bar.createDiv({ cls: "unreader-search-icon" }), "search");
 		this.searchInputEl = bar.createEl("input", {
 			cls: "unreader-search-input",
-			attr: { placeholder: "搜索正文…", spellcheck: "false" },
+			attr: { placeholder: "搜索正文与批注…", spellcheck: "false" },
 		});
 		this.searchCountEl = bar.createDiv({ cls: "unreader-search-count" });
 		const prevBtn = bar.createDiv({ cls: "unreader-search-btn", attr: { "aria-label": "上一处" } });
@@ -2527,6 +2596,15 @@ export class UNreaderView extends ItemView {
 		if (!root || !status || !list) return;
 		status.setText("搜索中…");
 		root.toggleClass("has-status", true);
+		// 先放当前文档的标注/书签；它们不依赖章节解析，PNG/扫描页也能被搜到。
+		const annotationMatches = this.annotationSearchMatches(q);
+		for (const match of annotationMatches) {
+			if (token.aborted) return;
+			this.searchMatches.push(match);
+			if (this.searchMatches.length === 1) root.toggleClass("has-results", true);
+			if (this.searchMatches.length <= 200) this.appendSearchRow(match, this.searchMatches.length - 1);
+			this.updateSearchCount();
+		}
 		for await (const ev of this.adapter.searchBook(q, token)) {
 			if (token.aborted) return;
 			if (ev.type === "progress") {
@@ -2541,12 +2619,48 @@ export class UNreaderView extends ItemView {
 				this.updateSearchCount();
 				continue;
 			}
-			status.setText(ev.total ? (ev.capped ? `共 ${ev.total} 处（仅显示前 200）` : `共 ${ev.total} 处`) : "没有找到匹配内容");
-			if (!ev.total) root.toggleClass("has-status", true);
+			const total = ev.total + annotationMatches.length;
+			status.setText(total
+				? (ev.capped || this.searchMatches.length > 200 ? `共 ${total} 处（仅显示前 200）` : `共 ${total} 处`)
+				: "没有找到匹配内容");
+			if (!total) root.toggleClass("has-status", true);
 		}
 	}
 
-	private appendSearchRow(ev: { index: number; matchIndex: number; cfi: string; label: string; pre: string; match: string; post: string }, arrayIdx: number): void {
+	private annotationSearchMatches(q: string): { index: number; matchIndex: number; cfi: string; label: string; pre: string; match: string; post: string; jump?: () => void }[] {
+		const needle = q.trim().toLocaleLowerCase();
+		if (!needle) return [];
+		const matches: { index: number; matchIndex: number; cfi: string; label: string; pre: string; match: string; post: string; jump?: () => void }[] = [];
+		for (const item of this.annotations.highlights) {
+			const haystack = `${item.text}\n${item.comment ?? ""}`;
+			const index = haystack.toLocaleLowerCase().indexOf(needle);
+			if (index < 0) continue;
+			matches.push({
+				index: 0,
+				matchIndex: 0,
+				cfi: item.anchor,
+				label: "标注",
+				...searchExcerpt(haystack, index, q.length),
+				jump: () => this.jumpToAnnotation(item.anchor, item.text),
+			});
+		}
+		for (const item of this.annotations.bookmarks) {
+			const haystack = item.label || "书签";
+			const index = haystack.toLocaleLowerCase().indexOf(needle);
+			if (index < 0) continue;
+			matches.push({
+				index: 0,
+				matchIndex: 0,
+				cfi: item.anchor,
+				label: "书签",
+				...searchExcerpt(haystack, index, q.length),
+				jump: () => this.jumpToAnnotation(item.anchor),
+			});
+		}
+		return matches;
+	}
+
+	private appendSearchRow(ev: { index: number; matchIndex: number; cfi: string; label: string; pre: string; match: string; post: string; jump?: () => void }, arrayIdx: number): void {
 		const list = this.searchListEl;
 		if (!list) return;
 		const row = list.createDiv({ cls: "unreader-search-row", attr: { "data-search-idx": String(arrayIdx) } });
@@ -2573,6 +2687,10 @@ export class UNreaderView extends ItemView {
 		this.searchPointer = i;
 		this.updateSearchCount();
 		this.markActiveSearchRow();
+		if (m.jump) {
+			m.jump();
+			return;
+		}
 		void this.adapter.jumpToSearchMatch(m.index, m.matchIndex, m.cfi);
 	}
 
@@ -2879,6 +2997,11 @@ export class UNreaderView extends ItemView {
 				onInlineFootnote: (html, href, jump, anchor, desktopHover) => this.openInlineFootnote(html, href, jump, anchor, desktopHover),
 				onSelection: info => this.handleContinuousSelection(info),
 				onShowAnnotation: (cfi, range) => this.handleShowAnnotation(cfi, range),
+				onShowHighlightComment: cfi => {
+					const item = this.annotations.highlights.find(highlight => highlight.anchor === cfi);
+					if (item?.comment) this.openAnnotationPanel(item.anchor);
+				},
+				onExternalAnnotationClick: id => this.plugin.notifyExternalAnnotationClick(id),
 				onFrameReady: doc => this.wireFrameDoc(doc),
 				onFrameKey: e => { this.handleKey(e); },
 				onFrameTap: () => {
@@ -2887,7 +3010,6 @@ export class UNreaderView extends ItemView {
 					this.dismissFloatingOnBlankClick();
 				},
 				onScrollActivity: active => this.handleScrollActivity(active),
-				onSwipe: info => this.handleFrameSwipe(info),
 				onTapZone: (ratio, stamp) => this.handleTapZone(ratio, stamp),
 				onPodcastTimestamp: seconds => this.jumpPodcastTo(seconds),
 				onNavDerived: () => this.renderNavPanel(),
@@ -2919,6 +3041,7 @@ export class UNreaderView extends ItemView {
 			this.navJump = jumpToEntry;
 			this.renderNavPanel();
 			this.adapter.restoreHighlights(this.annotations.highlights);
+			this.adapter.syncHighlightCommentMarkers(this.annotations.highlights);
 			if (this.isFeedSource()) await this.reconcileFeedAnnotations();
 			if (token !== this.loadingToken) return;
 			if (this.isFeedSource()) this.annotationsPanel.setMode("annotations");
@@ -3693,6 +3816,8 @@ export class UNreaderView extends ItemView {
 			// 缩略图取数与 md 侧（sidePanels.createSidePanel）**同一套实现** ——
 			// 两条装配路径都必须接，否则分屏时两处卡片表现会分裂（见 core/cardThumbSources 头注）。
 			resolveNoteThumb: createNoteThumbResolver(this.app),
+			// 截图标注（PDF 框选）在本面板同样要能显示：路径 → 资源 URL 与原生侧栏共用一个函数。
+			resolveShot: path => shotResourceUrl(this.app, path),
 			resolveFeedThumb: createFeedThumbResolver(this.plugin),
 			loadBookPreview: path => {
 				const file = this.app.vault.getFileByPath(path);
@@ -3793,13 +3918,14 @@ export class UNreaderView extends ItemView {
 			this.aiPanel?.runToolById(id, text);
 		},
 		});
-		// 固定定位：工具条显示在正文区底部居中，不跟随选区（规避系统选区菜单同位置冲突）
+		// 锚定选区：与 UNagent 一致，桌面贴右上、手机贴左右并避让系统长按菜单。
 		this.selectionToolbar.setMobileInteraction(this.mobileSelection);
 		this.mobileSelection.bind({ doc: body.ownerDocument, body: () => body, read: () => null });
-		this.selectionToolbar.setFixed(true);
+		this.selectionToolbar.setFixed(false);
 		this.selectionToolbar.setOnVisibilityChange((_visible, inRailMode) => {
 			if (!_visible) this.mobileSelection?.end();
-			this.sideNav?.setSelectionMode(inRailMode);
+			this.toolbarInRail = inRailMode;
+			this.sideNav?.setSelectionMode(this.toolbarInRail || this.popoverInRail);
 		});
 		// bounds 现测供体：评论编辑区展开时输入框会拉起键盘，官方随之把 `.app-container`
 		// 收缩到 `100vh - --keyboard-height`（键盘上方还有一条 .mobile-toolbar 浮层压在最底）。
@@ -3865,6 +3991,12 @@ export class UNreaderView extends ItemView {
 		});
 		// bounds 供体与划词工具条同一份（stageBoundsNow）：定位坐标系、可用区裁剪完全一致
 		this.highlightPopover.setBoundsResolver(() => this.stageBoundsNow());
+		// 点已有高亮的编辑按钮同样落进左缘功能轨（2026-12-02 用户要求「浮动工具栏彻底删除，
+		// 按钮都在侧边工具栏按情景显示」）：只留评论输入卡在轨外（轨宽放不下输入框）。
+		this.highlightPopover.setOnVisibilityChange((_visible, inRailMode) => {
+			this.popoverInRail = inRailMode;
+			this.sideNav?.setSelectionMode(this.toolbarInRail || this.popoverInRail);
+		});
 		body.appendChild(this.highlightPopover.containerEl);
 
 		this.appearancePanel = new AppearancePanel({
@@ -3930,8 +4062,10 @@ export class UNreaderView extends ItemView {
 		});
 
 		this.sideNav = new SideNav();
+		this.sideNav.setPinStorageKey("unreader-reader-rail-pin");
 		// 工具条在上方先构造，但 SideNav 的功能轨槽到这里才存在；必须先建 SideNav 再接 rail host。
 		this.selectionToolbar.setRailHost(this.sideNav.getSelectionToolbarHost());
+		this.highlightPopover.setRailHost(this.sideNav.getSelectionToolbarHost());
 		// 功能轨排列（2026-09-29 按使用场景分组重排，2026-10-01 书架/订阅合并成侧边栏
 		// 开关并归入内容标记组），自上而下 = 由「正在读的内容」到「整个应用」：返回
 		// （构造器固定在最顶）→ ① 定位与导航（目录/搜索）→ ② 内容标记与出处
@@ -3954,7 +4088,7 @@ export class UNreaderView extends ItemView {
 			this.syncRailButtons();
 			this.alignActionsRail();
 		};
-		this.railSearchBtn = this.sideNav.addIconButton("search", "搜索正文", () => this.toggleSearch());
+		this.railSearchBtn = this.sideNav.addIconButton("search", "搜索正文与批注", () => this.toggleSearch());
 		this.railSearchBtn.addClass("is-doc-only-control");
 		this.sideNav.addSeparator();
 		// ② 内容标记与出处
@@ -3971,7 +4105,8 @@ export class UNreaderView extends ItemView {
 		// 「星标（收藏文章）」与「书签（收藏当前位置）」是两件事，但占功能轨上同一格：
 		// 书源只给书签（书没有「文章收藏」概念），Feed 源只给星标（文章的位置收藏没意义，
 		// 收藏整篇才是列表里「收藏」筛选与卡片上那颗星的口径）。两枚互斥，各挂一个开关类。
-		const railBookmarkBtn = this.sideNav.addIconButton("bookmark", "在当前书籍添加阅读位置书签", () => this.openBookmarkModal());
+		const railBookmarkBtn = this.railBookmarkBtn = this.sideNav.addIconButton("bookmark", "在当前书籍添加阅读位置书签", () => this.addReadingBookmark());
+		railBookmarkBtn.setAttribute("aria-expanded", "false");
 		railBookmarkBtn.addClass("is-book-only-control");
 		this.railStarBtn = this.sideNav.addIconButton("star", "收藏当前文章", () => void this.toggleCurrentFeedStar());
 		this.railStarBtn.addClass("is-feed-only-control");
@@ -4095,7 +4230,7 @@ export class UNreaderView extends ItemView {
 			if (this.selectionToolbar?.containerEl.contains(target) || this.highlightPopover?.containerEl.contains(target)) return;
 			if (this.translationCard?.containerEl.contains(target) || this.aiPanel?.containerEl.contains(target)) return;
 			// 点击在侧边栏、目录、笔记面板等常驻 UI 上也不自动关闭（避免误触）
-			if (target.closest(".unreader-anno-panel, .unreader-toc-panel, .unreader-appearance-panel, .unreader-immersion-switch, .unreader-actions, .unreader-nav")) return;
+			if (target.closest(".unreader-anno-panel, .unreader-toc-panel, .unreader-appearance-panel, .unreader-immersion-switch, .unreader-bookmark-inline, .unreader-actions, .unreader-nav")) return;
 			this.dismissFloatingOnBlankClick();
 		});
 		// Esc 直接关闭所有浮层
@@ -4131,6 +4266,7 @@ export class UNreaderView extends ItemView {
 	}
 
 	private showEmpty(): void {
+		this.closeBookmarkInput?.();
 		const sourceKey = this.currentSourceKey();
 		if (sourceKey && this.loadedPath !== sourceKey) this.settleNativeSidebarSourceLoad(sourceKey, false);
 		this.plugin.updateNativeSidebarContext(null);
@@ -5043,6 +5179,7 @@ export class UNreaderView extends ItemView {
 	}
 
 	private syncAnnotationViews(): void {
+		this.adapter.syncHighlightCommentMarkers(this.annotations.highlights);
 		if (this.annotationsPanel.isOpen()) this.annotationsPanel.render(this.annotations);
 		const context = this.getNativeSidebarContext();
 		if (context) this.plugin.refreshNativeSidebarAnnotations(context.key);
@@ -5069,6 +5206,7 @@ export class UNreaderView extends ItemView {
 		this.sideNav?.setCustomButtons(
 			buttons.filter(b => b.showInRail !== false).map(b => ({ id: b.id, commandId: b.commandId, label: b.label, icon: b.icon })),
 			onRun,
+			exists,
 		);
 		this.selectionToolbar?.setCustomButtons(
 			buttons.filter(b => b.showInSelbar !== false).map(b => ({ id: b.id, commandId: b.commandId, label: b.label, icon: b.icon })),
@@ -5154,9 +5292,13 @@ export class UNreaderView extends ItemView {
 		if (await this.persistAnnotations()) this.syncAnnotationViews();
 
 		// let the user refine / continue editing the fresh highlight
+		const first = sel.rects?.find(rect => rect.right > rect.left && rect.bottom > rect.top);
+		const anchor = first
+			? new DOMRect(first.left, first.top, first.right - first.left, first.bottom - first.top)
+			: null;
 		this.highlightPopover.showFor(
 			{ id: item.id, anchor: item.anchor, text: item.text, color: item.color, comment: item.comment ?? "" },
-			null,
+			anchor,
 			this.stageBoundsNow(),
 			true,
 		);
@@ -5191,20 +5333,23 @@ export class UNreaderView extends ItemView {
 
 	/* ---------------- bookmarks ---------------- */
 
-	openBookmarkModal(): void {
-		if (!this.lastRelocate?.cfi) {
+	addReadingBookmark(): void {
+		const location = this.lastRelocate;
+		const sourceKey = this.loadedPath;
+		const button = this.feedRef ? this.railStarBtn : this.railBookmarkBtn;
+		if (!location?.cfi || !sourceKey || sourceKey !== this.currentSourceKey() || !button) {
 			new Notice("请先开始阅读");
 			return;
 		}
-		const defaultLabel = this.lastRelocate.sectionLabel || this.currentFeedEntry?.title || "";
-		new BookmarkModal(this.app, label => {
-			const anchor = this.lastRelocate!.cfi;
+		const defaultLabel = location.sectionLabel || this.currentFeedEntry?.title || "";
+		const contentHash = this.activeFeedContentHash ?? this.currentFeedEntry?.contentHash;
+		this.toggleBookmarkInput(button, "书签名称", label => {
+			if (this.loadedPath !== sourceKey || this.currentSourceKey() !== sourceKey) return;
 			this.annotations.bookmarks.push({
 				id: this.nextAnnotationId(),
-				anchor,
-				// 与重命名同一条安全化通道：章节标题里也可能带 `|`，同样会切错笔记分列
+				anchor: location.cfi,
 				label: sanitizeBookmarkLabel(label) || sanitizeBookmarkLabel(defaultLabel) || "书签",
-				contentHash: this.activeFeedContentHash ?? this.currentFeedEntry?.contentHash,
+				contentHash,
 			});
 			void this.persistAnnotations().then(ok => {
 				if (ok) {
@@ -5212,7 +5357,68 @@ export class UNreaderView extends ItemView {
 					new Notice("书签已添加");
 				}
 			});
-		}).open();
+		});
+	}
+
+	private toggleBookmarkInput(button: HTMLElement, label: string, onSubmit: (value: string) => void): void {
+		const wasOpen = button.getAttribute("aria-expanded") === "true";
+		this.closeBookmarkInput?.();
+		if (wasOpen) return;
+		// 功能轨旁的输入框避开按钮列表的裁剪，播客输入框跟随播放条的层级。
+		const host = button.closest<HTMLElement>(".unreader-podcast-bar") ?? this.sideNav.actionsEl.parentElement;
+		if (!host) return;
+
+		const form = host.createEl("form", { cls: "unreader-bookmark-inline is-open", attr: { "aria-label": label } });
+		const input = form.createEl("input", {
+			type: "text",
+			attr: { "aria-label": label, placeholder: `${label}（可选）`, enterkeyhint: "done" },
+		});
+		const cancel = form.createEl("button", {
+			cls: "clickable-icon",
+			attr: { type: "button", "aria-label": "取消添加书签", title: "取消添加书签" },
+		});
+		setIcon(cancel, "x");
+		const save = form.createEl("button", {
+			cls: "clickable-icon unreader-bookmark-confirm",
+			attr: { type: "submit", "aria-label": "添加书签", title: "添加书签" },
+		});
+		setIcon(save, "check");
+
+		const toolbar = button.closest<HTMLElement>(".unreader-actions");
+		const position = () => {
+			if (button.getClientRects().length) {
+				placeGrowingPopover(form, button, undefined, false, {
+					toolbar: toolbar ?? button,
+					rowSelector: "input",
+				});
+			} else {
+				resetPopoverPlacement(form);
+			}
+		};
+		const stopPositioning = watchGrowingPopover(form, button, position);
+		const close = () => {
+			stopPositioning();
+			closeFloatingPanel(form);
+			form.remove();
+			button.setAttribute("aria-expanded", "false");
+			this.closeBookmarkInput = null;
+			this.syncRailButtons();
+		};
+		openFloatingPanel(form, close, button);
+		this.closeBookmarkInput = close;
+		button.setAttribute("aria-expanded", "true");
+		this.syncRailButtons();
+		position();
+		input.focus({ preventScroll: true });
+
+		form.addEventListener("keydown", event => event.stopPropagation());
+		cancel.addEventListener("click", close);
+		form.addEventListener("submit", event => {
+			event.preventDefault();
+			if (this.closeBookmarkInput !== close) return;
+			close();
+			onSubmit(input.value);
+		});
 	}
 
 	private deleteBookmark(id: number): void {
@@ -5347,56 +5553,6 @@ export class UNreaderView extends ItemView {
 			// 复位只走显式唤出：handleTapZone / releaseNativeNav / 外观变更 / 退出全沉浸。
 		}
 		this.syncNativeNav(direction === "down" ? "scroll-down" : "scroll-up");
-	}
-
-	/** 连续模式 iframe 内横向滑动 → 转发给 Obsidian 原生侧栏手势。
-	 *
-	 *  原生手势的唯一入口就是 workspace 的 "swipe" 事件（obsidian.asar：
-	 *  `Rm(workspace.containerEl, e => workspace.trigger("swipe", e))`），
-	 *  WorkspaceDrawer 订阅它、并在处理中**同步**调用 info.registerCallback
-	 *  取回 move/cancel/finish，逐帧写侧栏 transform、按阈值判定开合。
-	 *  触摸落在章节 iframe 内时原生识别器收不到 touchstart，这里由引擎在 iframe
-	 *  内识别后把同构载荷送上来补这个缺口 —— 合成一份 info 同步 trigger 即可，
-	 *  跟手拖拽/阈值/动画/导航栏联动全部走原生实现，不自造一套。
-	 *
-	 *  只有 layoutReady 之后、且存在可开合的侧栏时才会被 registerCallback 收下；
-	 *  没被收下就返回 false，引擎随即放弃本手势、不拦截滚动。 */
-	private handleFrameSwipe(info: FrameSwipeInfo): boolean {
-		let accepted = false
-		const payload = {
-			// 原生识别器产物里的字段（evt/touch 仅部分订阅者会转发，抽屉分支不读）
-			evt: null,
-			touch: null,
-			points: 1,
-			direction: "x",
-			// 另有两个 swipe 订阅者（下拉快捷动作、双指返回）会校验 targetEl
-			// 落在主区域容器内，必须给真实节点而非 null
-			targetEl: this.contentHost,
-			startX: info.startX,
-			startY: info.startY,
-			x: info.x,
-			y: info.y,
-			registerCallback: (cb: unknown): unknown => {
-				accepted = true
-				info.registerCallback(cb as never)
-				return cb
-			},
-		}
-		try {
-			this.app.workspace.trigger("swipe", payload)
-		} catch (e) {
-			console.warn("[UNreader] workspace swipe trigger failed", e)
-			return false
-		}
-		if (accepted) {
-			// 手势被抽屉接收 = 手指已经离开「选字意图」，等价于 iOS 的「点选区外」。
-			// 镜像原生抽屉展开时的 Av()（blur + 清选区）：至少把浮层收掉，否则选区
-			// 工具条挂在 document.body 且 z-index 高于抽屉，会浮在侧栏上面。
-			// 正文选区本身保留——用户可能是选完字再用侧栏，清掉反而更坏。
-			try { if (this.selectionToolbar?.visible) this.selectionToolbar.hide() } catch { /* ignore */ }
-			this.dismissHover()
-		}
-		return accepted
 	}
 
 	/** 本视图当前是否提交隐藏意图给共享导航协调器。 */
@@ -5726,17 +5882,6 @@ export class UNreaderView extends ItemView {
 				// 页首显隐会让进度条让位量变化；动画期间几何还在半路，等过渡结束补测一次
 				this.scheduleProgressTopResync();
 			}
-			// 系统状态栏（时间/电量）随原生页首接管显隐（仅手机形态；平板保留系统时间）。
-			// 桥可用性必须回写：不可用时安全区仍在，进度条不能钻到系统状态栏底下。
-			if (inputs.phoneLike) {
-				if (this.statusBarBridgeAvailable === null || headerHidden !== this.statusBarDesiredHiddenState) {
-					this.statusBarDesiredHiddenState = headerHidden;
-					this.statusBarBridgeUsable = this.setSystemStatusBarVisible(!headerHidden);
-					this.statusBarHiddenState = headerHidden && this.statusBarBridgeUsable;
-				} else {
-					this.statusBarBridgeUsable = this.statusBarBridgeAvailable === true;
-				}
-			}
 			// 底栏（app 级 mobile-navbar）只有**手机形态**才有：平板（官方
 			// `body.is-tablet .mobile-navbar { display:none }`）与桌面压根没有这个东西，
 			// 不进 is-hidden-nav 通道（系统状态栏同理，见上）。窗口跨过官方的
@@ -5754,6 +5899,14 @@ export class UNreaderView extends ItemView {
 				this.releaseNativeNav();
 				return;
 			}
+				// 只有活动的手机布局阅读视图可以请求系统状态栏切换。
+				if (this.statusBarBridgeAvailable === null || headerHidden !== this.statusBarDesiredHiddenState) {
+					this.statusBarDesiredHiddenState = headerHidden;
+					this.statusBarBridgeUsable = this.setSystemStatusBarVisible(!headerHidden);
+					this.statusBarHiddenState = headerHidden && this.statusBarBridgeUsable;
+				} else {
+					this.statusBarBridgeUsable = this.statusBarBridgeAvailable === true;
+				}
 				// 底栏：`is-hidden-nav` 由 NativeChromeGate 汇总所有活动 owner 后统一写。
 				// 本视图只提交自己的目标态；其他 Reader / Markdown 视图不能互相摘对方的类。
 				// 同一步里还要给底栏「让位」：藏起它的同时让它**脱离布局流**，把它在
@@ -6050,9 +6203,24 @@ export class UNreaderView extends ItemView {
 		if (!root || !body) return;
 		// 手机/平板轨道由 CSS 固定在视口中心；这里不再读取随原生导航显隐变化的
 		// root/body 高度，也不把灯绳、底栏动画中间值写回轨道边界。
+		// 但**目录条变量仍要写**（2026-12-08 补）：early-return 曾让平板/手机完全
+		// 读不到对称留白口径，改动在 iPad 上「看不到区别」就是这么来的。
 		if (document.body.classList.contains("is-phone") || document.body.classList.contains("is-tablet")) {
 			const height = window.visualViewport?.height ?? window.innerHeight;
 			root.classList.toggle("is-floating-cramped", height < 184);
+			// ⚠️ **必须用 leaf（root）的实测高度，不能用视口高度**（2026-12-08 iPad 报障）：
+			// 官方 `.workspace-leaf { contain: strict !important }` 让 leaf 成为 fixed 后代的
+			// 包含块，CSS 那侧 `top` 已从 `50dvh` 改成 `50%`（相对 leaf）。这里若还按视口
+			// 算 max-height，iPad 上 leaf 比视口矮（标签栏占掉一截），轨道就会按屏幕高度
+			// 撑开、比正文区还高，上留白被吃光 ⇒ 又是「上大下小」。
+			const railHeight = root.getBoundingClientRect().height || height;
+			const navAvailable = Math.max(0, Math.floor(railHeight - 2 * MIN_RAIL_INSET));
+			if (root.style.getPropertyValue("--ur-nav-max-height") !== `${navAvailable}px`) {
+					root.setCssProps({ "--ur-nav-max-height": `${navAvailable}px` });
+			}
+				if (root.style.getPropertyValue("--ur-nav-center-shift") !== "0") {
+					root.setCssProps({ "--ur-nav-center-shift": "0" });
+			}
 			return;
 		}
 		const bodyRect = body.getBoundingClientRect();
@@ -6155,14 +6323,27 @@ export class UNreaderView extends ItemView {
 		const centerShift = (top + bottom) / 2 - bodyRect.height / 2;
 		const shift = Number.isFinite(centerShift) ? centerShift.toFixed(1) : "0";
 
+		// 右缘章节轨与左侧功能轨分开算（2026-12-08「上下间距不等、缩短下边距」）：
+		// 旧口径把轨道中心挪到 [top, bottom] 的中点，而底部让位（原生栏/播客条）通常
+		// 远大于顶部灯绳 ⇒ 轨道被推偏上，屏幕上看着「上窄下宽」。
+		// 新口径：中心固定在容器几何正中（上下留白天然相等），上下留白统一取
+		// max(顶部让位, 底部让位)，两端都不压 chrome，下边距明显收短。
+		// 页首显隐只改 topInset；其余量由 railBounds 的冻结窗口过滤过渡期抖动，
+		// 稳定后按新值重算 = 自动适配，不需要另写一套隐藏态口径。
+		const topInset = Math.max(0, top);
+		const bottomInset = Math.max(0, bodyRect.height - bottom);
+		// 下限参与取 max：实测让位很小时（页首隐藏、无底栏）仍留出看得到的空白。
+		const evenInset = Math.max(topInset, bottomInset, MIN_RAIL_INSET);
+		const navAvailable = Math.max(0, Math.floor(bodyRect.height - 2 * evenInset));
+
 		// 只在值变化时写，避免 ResizeObserver 回调里产生无意义样式失效。
 		const setVar = (name: string, value: string): void => {
 			if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
 		};
 		setVar("--ur-actions-max-height", `${available}px`);
 		setVar("--ur-actions-center-shift", `${shift}px`);
-		setVar("--ur-nav-max-height", `${available}px`);
-		setVar("--ur-nav-center-shift", `${shift}px`);
+		setVar("--ur-nav-max-height", `${navAvailable}px`);
+		setVar("--ur-nav-center-shift", "0");
 		setVar("--ur-nav-panel-max", `${available}px`);
 
 		// 缓存刷新已并入上面的 resolveRailBounds（同一份判据，别再在这里补第二处）：
@@ -6927,7 +7108,7 @@ export class UNreaderView extends ItemView {
 	 *  StatusBar.show）；全沉浸中用户滑动（官方悬浮导航可能趁机放出状态栏）。
 	 *  只在我们真的持有隐藏态时动作，退出沉浸后不会误藏。 */
 	private reassertStatusBarHidden(): void {
-		if (!this.statusBarHiddenState) return;
+		if (!this.statusBarHiddenState || !this.phoneLike() || !this.isSelfActive()) return;
 		this.setSystemStatusBarVisible(false);
 	}
 
@@ -6938,6 +7119,15 @@ export class UNreaderView extends ItemView {
 	private setSystemStatusBarVisible(visible: boolean): boolean {
 		try {
 			if (!(Platform.isMobile || Platform.isIosApp || Platform.isAndroidApp)) return true;
+			// 台前调度中的 iPad 会随窗口尺寸切换 is-phone/is-tablet。系统状态栏的
+			// 显隐又会改变可用高度，因此在临界尺寸可能触发下一次布局切换。
+			// 看显示屏的短边，缩窗时它与 WebView 的尺寸不同。平板保留系统状态栏，
+			// 阅读区仍然按当前窗口尺寸适配。
+			const screen = this.containerEl.ownerDocument.defaultView?.screen;
+			if (Platform.isIosApp && screen && Math.min(screen.width, screen.height) >= 600) {
+				this.statusBarBridgeAvailable = false;
+				return false;
+			}
 			const bridge = (window as unknown as {
 				Capacitor?: { Plugins?: { StatusBar?: { hide?: (opts?: { animation?: string }) => Promise<unknown>; show?: () => Promise<unknown> } } };
 			}).Capacitor?.Plugins?.StatusBar;
@@ -6975,6 +7165,7 @@ export class UNreaderView extends ItemView {
 	/** 进入会话级全沉浸：关闭所有浮层，冻结 chrome 状态机，仅保留明确例外。 */
 	private enterFullImmersion(): void {
 		if (this.fullImmersion) return;
+		this.closeBookmarkInput?.();
 		this.fullImmersion = true;
 		this.fullImmersionRevealed = false;
 		this.sideNav?.closePanel();
@@ -7171,13 +7362,13 @@ export class UNreaderView extends ItemView {
 		this.railAppearanceBtn?.setAttribute("aria-label", appearanceLabel);
 		this.railAppearanceBtn?.setAttribute("title", appearanceLabel);
 		this.railSearchBtn?.toggleClass("is-active", this.searchOpen);
-		const searchLabel = this.searchOpen ? "关闭正文搜索" : "搜索当前书籍正文";
+		const searchLabel = this.searchOpen ? "关闭正文与批注搜索" : "搜索当前书籍正文与批注";
 		this.railSearchBtn?.setAttribute("aria-label", searchLabel);
 		this.railSearchBtn?.setAttribute("title", searchLabel);
 		const aiOpen = !!this.aiPanel?.isOpen();
 		this.railAIBtn?.toggleClass("is-active", aiOpen);
 		// 原生侧栏只参与按钮高亮；只有阅读区内的操作浮层才需要保持功能轨展开。
-		this.sideNav?.setActionsPanelOpen(!!this.annotationsPanel?.isOpen() || appearanceOpen || aiOpen || this.searchOpen);
+		this.sideNav?.setActionsPanelOpen(!!this.annotationsPanel?.isOpen() || appearanceOpen || aiOpen || this.searchOpen || !!this.closeBookmarkInput);
 		const aiLabel = aiOpen ? "关闭 AI 助手" : "打开 AI 助手";
 		this.railAIBtn?.setAttribute("aria-label", aiLabel);
 		this.railAIBtn?.setAttribute("title", aiLabel);
@@ -7251,12 +7442,7 @@ export class UNreaderView extends ItemView {
 
 	/** 快速打开本插件的设置页（Obsidian 设置 → UNreader） */
 	private openPluginSettings(): void {
-		const setting = (this.app as unknown as {
-			setting?: { open: () => void; openTabById: (id: string) => void };
-		}).setting;
-		if (!setting) return;
-		setting.open();
-		setting.openTabById("unreader");
+		this.plugin.openPluginSettings();
 	}
 
 	/** 点按屏幕：快速开/关悬浮工具栏。翻页由滑动完成，点按不触发翻页——
@@ -7333,11 +7519,12 @@ export class UNreaderView extends ItemView {
 		// 功能轨已完整展示（点按展开/钉住/标注面板钉住推开）→ 点按语义为「已显示」
 		const actionsShown = (this.sideNav?.isActionsFullyShown() ?? false)
 			|| (this.pinned && (this.annotationsPanel?.isOpen() ?? false));
-		if (hidden) {
+		const action = nextNormalChromeTapAction(hidden, revealed, actionsShown);
+		if (action === "show") {
 			// 全隐藏 → 唤出所有元素，且工具栏完整展开
 			root.removeClass("chrome-hidden");
 			root.addClass("chrome-revealed");
-		} else if (!revealed && !actionsShown) {
+		} else if (action === "expand") {
 			// 半隐藏 → 不隐藏任何元素，只把工具栏完整滑出
 			root.addClass("chrome-revealed");
 		} else {
@@ -7432,7 +7619,7 @@ export class UNreaderView extends ItemView {
 			// 不再贴着高亮的几何框。高亮文本已在上方被自动选中，AI 选区工具照常可用。
 			this.highlightPopover.showFor(
 				{ id: hl.id, anchor: hl.anchor, text: hl.text, color: hl.color, comment: hl.comment ?? "" },
-				null,
+				this.anchorFromRange(range),
 				this.stageBoundsNow(),
 			);
 			return;
@@ -7452,6 +7639,11 @@ export class UNreaderView extends ItemView {
 
 	private handleAnnotationHover(e: MouseEvent, isPreviewKey: boolean, trigger: MouseEvent | KeyboardEvent): void {
 		if (!this.bodyEl) return;
+		const target = e.target as Element | null;
+		if (target?.closest?.(`.${COMMENT_MARKER_CLASS}`)) {
+			if (this.hoverRaf || this.hoverPopover || this.hoveredId != null) this.dismissHover();
+			return;
+		}
 		if (!isPreviewKey) {
 			if (this.hoverRaf || this.hoverPopover || this.hoveredId != null) this.dismissHover();
 			return;
@@ -7505,7 +7697,7 @@ export class UNreaderView extends ItemView {
 		// 旧的高亮几何锚点与点按位置兜底随一致性要求退场。
 		this.highlightPopover.showFor(
 			{ id: hl.id, anchor: hl.anchor, text: hl.text, color: hl.color, comment: hl.comment ?? "" },
-			null,
+			this.anchorFromRange(hit.range),
 			this.stageBoundsNow(),
 		);
 	}
@@ -7591,7 +7783,10 @@ export class UNreaderView extends ItemView {
 		doc.addEventListener("scroll", () => {
 			// 编辑评论时不让路：键盘弹起会让容器滚动被 clamp，书页跟着「滚动」一次，
 			// 那不是用户要放弃标注（同 isEditingComment）。
-			if (!this.isEditingComment() && !this.mobileSelection.active) this.selectionToolbar.hide();
+			if (!this.isEditingComment() && !this.mobileSelection.active && this.selectionToolbar.visible) {
+				// 与 UNagent 一致：滚动时跟着选区重排；选区已经滚出/失效才收起。
+				this.selectionToolbar.refreshFromSelection();
+			}
 			this.dismissHover();
 		}, { passive: true });
 		// 选区变化 → 同步到主文档（三方插件「选中后快捷键」能读到，与 markdown 一致）
@@ -7843,8 +8038,44 @@ export class UNreaderView extends ItemView {
 	 *
 	 * 两个入口（侧栏跳转后的定位、正文点高亮）共用这一份换算，避免只修一处。
 	 */
+	/** Range → 宿主窗口坐标的矩形。书页在 iframe 里时 getClientRects 给的是
+	 *  frame 视口坐标，必须补上 frame 自身的左上偏移；否则三方插件（UNagent
+	 *  的加批注按钮 / 面板）会把书里的选区当成屏幕左上角。 */
+	private selectionRects(range: Range, doc: Document): ReaderSelectionRect[] {
+		const rects: ReaderSelectionRect[] = [];
+		let offsetLeft = 0;
+		let offsetTop = 0;
+		try {
+			const frame = doc.defaultView?.frameElement;
+			if (frame) {
+				const frameRect = frame.getBoundingClientRect();
+				if (Number.isFinite(frameRect.left)) offsetLeft = frameRect.left;
+				if (Number.isFinite(frameRect.top)) offsetTop = frameRect.top;
+			}
+		} catch {
+			// 跨窗口 / 已卸载的 frame 不补偏移，至少不抛错。
+		}
+		try {
+			const list = range.getClientRects();
+			for (let i = 0; i < list.length; i += 1) {
+				const rect = list[i];
+				if (!rect || !(rect.width > 0) || !(rect.height > 0)) continue;
+				if (![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)) continue;
+				rects.push({
+					left: rect.left + offsetLeft,
+					top: rect.top + offsetTop,
+					right: rect.right + offsetLeft,
+					bottom: rect.bottom + offsetTop,
+				});
+			}
+		} catch {
+			// 选区已失效时返回空表。
+		}
+		return rects;
+	}
+
 	private captureSelection(doc: Document, index: number): void {
-		if (this.appearancePanel.isOpen() || this.footnoteBackdrop || this.highlightPopover.visible) return;
+		if (this.appearancePanel.isOpen() || this.footnoteBackdrop) return;
 		const sel = doc.getSelection();
 		if (!sel || sel.isCollapsed) {
 			// 编辑评论期间**不算「选区没了」**：键盘弹起 / 焦点移进宿主输入框时，
@@ -7870,15 +8101,44 @@ export class UNreaderView extends ItemView {
 		this.mobileSelection.observe(doc);
 		const sel0 = sel.getRangeAt(0);
 		const cfi = this.adapter.rangeCFI(doc, sel0);
-		// 固定定位：工具条固定在正文区（stage）底部居中，不跟随选区。
-		// bounds 用 stage 在 body 本地坐标系的矩形（现测；键盘弹起后高度已裁到可用区底边）。
-		// 钉住侧边栏时 stage 被右移（原点不再为 0），必须带上 left/top，否则工具条会偏到左下。
+		// 高亮气泡开着时又划了词：这是**新的一次标注动作**，不是点高亮那条自动选中。
+		// 旧守卫 `highlightPopover.visible` 直接 return，气泡又只能靠「点书页空白」收 ——
+		// 而划词本身就在点/拖书页 ⇒ 气泡永久挂着、划词工具条永远不出（2026-12-08 报障）。
+		// 这里按 anchor 判同一条：同一条仍让路给气泡（点高亮后的改色/批注不能被抢），
+		// 新选区则先收气泡再继续走工具条。
+		if (this.highlightPopover.visible) {
+			if (this.isEditingComment()) return;
+			if (!cfi || this.highlightPopover.currentAnchor === cfi) return;
+			this.highlightPopover.hide();
+		}
+		const rects = this.selectionRects(sel0, doc);
+		// 锚定工具条：贴选区右上（手机避开系统菜单），bounds 用 stage 在 body 本地
+		// 坐标系的现测矩形。钉住侧边栏时 stage 被右移，必须带上 left/top。
 		const stageBounds = this.stageBoundsNow();
-		const rect = new DOMRect(stageBounds.left ?? 0, stageBounds.top ?? 0, stageBounds.width, stageBounds.height);
-		this.pendingSelection = { doc, index, text, cfi, rect, at: Date.now() };
-		this.lastExcerpt = { text, cfi, at: this.pendingSelection.at };
+		const first = rects.find(r => r.right > r.left && r.bottom > r.top);
+		const anchor = first
+			? new DOMRect(first.left, first.top, first.right - first.left, first.bottom - first.top)
+			: new DOMRect(stageBounds.left ?? 0, stageBounds.top ?? 0, stageBounds.width, stageBounds.height);
+		const rect = anchor;
+		this.pendingSelection = { doc, index, text, cfi, rect, rects, at: Date.now() };
+		this.lastExcerpt = { text, cfi, rects, at: this.pendingSelection.at };
 		if (this.translationCardOwnsSelection(text)) return;
-		this.selectionToolbar.showFor({ doc, text }, null, stageBounds);
+		this.selectionToolbar.showFor({ doc, text }, anchor, stageBounds, anchor);
+	}
+
+	private anchorFromRange(range: Range | null): DOMRect | null {
+		if (!range) return null;
+		try {
+			const doc = range.startContainer.ownerDocument;
+			if (!doc) return null;
+			const rects = this.selectionRects(range, doc);
+			const first = rects.find(rect => rect.right > rect.left && rect.bottom > rect.top);
+			return first
+				? new DOMRect(first.left, first.top, first.right - first.left, first.bottom - first.top)
+				: null;
+		} catch {
+			return null;
+		}
 	}
 
 	private copySelection(text: string): void {
@@ -8082,7 +8342,7 @@ export class UNreaderView extends ItemView {
 		return target.matches("input, textarea, select, [contenteditable=true]");
 	}
 
-	/** 连续模式下的宿主文档选区 → 工具条（固定定位：正文区底部居中，不跟随选区） */
+	/** 连续模式下的宿主文档选区 → 工具条（贴选区锚定，滚动/旋转时重排） */
 	private handleContinuousSelection(info: { text: string; cfi: string | null; rect: DOMRect }): void {
 		if (!info.text) {
 			// 编辑评论期间同 captureSelection：选区被系统收走 ≠ 用户放弃标注
@@ -8093,15 +8353,37 @@ export class UNreaderView extends ItemView {
 			this.clearMirrorSelection();
 			return;
 		}
-		if (this.appearancePanel.isOpen() || this.footnoteBackdrop || this.highlightPopover.visible) return;
-		// 固定定位：bounds 用 stage 在 body 本地坐标系的矩形（现测，见 stageBoundsNow）
+		if (this.appearancePanel.isOpen() || this.footnoteBackdrop) return;
+		// 与 captureSelection 同一条判据：气泡开着又划了新词 ⇒ 收气泡继续，别永久拦掉工具条。
+		if (this.highlightPopover.visible) {
+			if (this.isEditingComment()) return;
+			if (!info.cfi || this.highlightPopover.currentAnchor === info.cfi) return;
+			this.highlightPopover.hide();
+		}
+		// 锚定工具条：bounds 用 stage 在 body 本地坐标系的现测矩形。
 		const stageBounds = this.stageBoundsNow();
-		const local = new DOMRect(stageBounds.left ?? 0, stageBounds.top ?? 0, stageBounds.width, stageBounds.height);
+		const anchor = info.rect && info.rect.width > 0 && info.rect.height > 0
+			? new DOMRect(info.rect.left, info.rect.top, info.rect.width, info.rect.height)
+			: new DOMRect(stageBounds.left ?? 0, stageBounds.top ?? 0, stageBounds.width, stageBounds.height);
 		const idx = this.adapter.getCurrentIndex();
-		this.pendingSelection = { doc: document, index: idx, text: info.text, cfi: info.cfi, rect: local, at: Date.now() };
-		this.lastExcerpt = { text: info.text, cfi: info.cfi, at: this.pendingSelection.at };
+		const rects: ReaderSelectionRect[] = [];
+		if (
+			info.rect &&
+			[info.rect.left, info.rect.top, info.rect.right, info.rect.bottom].every(Number.isFinite) &&
+			info.rect.width > 0 &&
+			info.rect.height > 0
+		) {
+			rects.push({
+				left: info.rect.left,
+				top: info.rect.top,
+				right: info.rect.right,
+				bottom: info.rect.bottom,
+			});
+		}
+		this.pendingSelection = { doc: document, index: idx, text: info.text, cfi: info.cfi, rect: anchor, rects, at: Date.now() };
+		this.lastExcerpt = { text: info.text, cfi: info.cfi, rects, at: this.pendingSelection.at };
 		if (this.translationCardOwnsSelection(info.text)) return;
-		this.selectionToolbar.showFor({ doc: document, text: info.text }, null, stageBounds);
+		this.selectionToolbar.showFor({ doc: document, text: info.text }, anchor, stageBounds, anchor);
 		// 镜像到宿主文档并归还焦点：UNmemos 快速记录 / UNagent 快速引用等以受信事件读取选区
 		this.syncSelectionToHost(info.text);
 	}

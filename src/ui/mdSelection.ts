@@ -22,12 +22,15 @@ import { NativeChromeGate } from "./nativeChromeGate";
 import { nodeChain, recordCaptureDiag } from "./selectionDiag";
 import { isDebugEnabled, onDiagnosticClear } from "../core/debugLog";
 import { SelectionToolbar } from "./selectionToolbar";
+import { HighlightPopover } from "./highlightPopover";
+import { addHighlightCommentMarker } from "../core/highlightCommentMarker";
+import { clearSelectionOutline, showSelectionOutline } from "./selectionOutline";
 import {
-	analyzeHighlight, demark, demarkWindow, lineOffsetAt, planHighlight,
+	analyzeHighlight, collectHighlights, COLOR_EMOJI, demark, demarkWindow, encodeMdHighlightComment, lineOffsetAt, planHighlight,
 	countNonSpace, resolveByCharSpan, resolveByCharSpanInBlock, resolveByTokens,
 	resolveSelection, sameTokens, splitRuns,
 	tokenIndexAtVisible, tokenize,
-	type Demarked, type ResolvedRange,
+	type Demarked, type MdHighlightSpan, type ResolvedRange,
 } from "../core/mdSelectionMap";
 import { applyEditPlan } from "../core/mdHighlightWrite";
 import { supportsColorHighlight } from "../core/obsidianCapabilities";
@@ -56,6 +59,8 @@ export interface MdSelectionDeps {
 	/** 阅读模式下写文件会触发官方重渲染；调用方给出「记住滚动位置」的取还器，
 	 *  写入后照原样还回去（拿不到 = 不保位，不影响正确性）。 */
 	holdScroll?(): (() => void) | null
+	/** 打开当前笔记的标注列表并定位这条批注；由 md 宿主接原生侧栏。 */
+	openAnnotation?(anchor: string): void
 }
 
 /** 选区事件合并后的去抖（与 readerView 的选区采集同量级）。 */
@@ -291,6 +296,17 @@ export class MdSelectionController {
 
 	private mobile!: MobileSelectionInteractionController;
 
+	private readonly highlightPopover: HighlightPopover;
+	private highlightEdit: { path: string; source: string; span: MdHighlightSpan } | null = null;
+	private highlightClick = 0;
+	private commentObserver: MutationObserver | null = null;
+	private commentFrame = 0;
+	private commentRevision = 0;
+	private readonly renderedComments = new Map<HTMLElement, { button: HTMLButtonElement; comment: string; anchor: string }>();
+	private selectionInRail = false;
+	private highlightInRail = false;
+	private readonly selectionOutlineOwner = {};
+
 	constructor(private readonly deps: MdSelectionDeps) {
 		this.toolbar = new SelectionToolbar({
 			onDismissSelection: () => {
@@ -332,6 +348,21 @@ export class MdSelectionController {
 				this.deps.runAiTool(id, text);
 			},
 		});
+		this.highlightPopover = new HighlightPopover({
+			avoidNativeBars: true,
+			onComment: (_id, comment) => this.editExistingHighlight({ comment }),
+			onColor: (_id, color) => { void this.editExistingHighlight({ color }); },
+			onDelete: () => { void this.editExistingHighlight({ remove: true }); },
+			onRunAiTool: (id, text) => {
+				this.highlightPopover.hide();
+				this.deps.runAiTool(id, text);
+			},
+		});
+		this.highlightPopover.setBoundsResolver(() => this.deps.bounds());
+		this.highlightPopover.setOnVisibilityChange((_visible, inRail) => {
+			this.highlightInRail = inRail;
+			this.syncRailMode();
+		});
 		this.mobile = new MobileSelectionInteractionController({
 			enabled: () => Platform.isMobile,
 			tools: node => this.toolbar.containerEl.contains(node),
@@ -361,7 +392,8 @@ export class MdSelectionController {
 		this.toolbar.setOnVisibilityChange((_visible, inRailMode) => {
 
 			if (!_visible) this.mobile.end();
-			this.deps.onSelectionRailModeChange?.(inRailMode);
+			this.selectionInRail = inRailMode;
+			this.syncRailMode();
 			this.syncAnnotationChrome();
 		});
 	}
@@ -698,13 +730,27 @@ export class MdSelectionController {
 		const host = this.deps.host();
 		if (!host || this.attached) return;
 		this.attached = true;
+		const content = this.deps.view()?.contentEl;
+		if (content) {
+			this.commentObserver = new MutationObserver(records => {
+				if (records.some(record => (record.type === "characterData" && record.target.parentElement?.closest("mark")) ||
+					[...record.addedNodes, ...record.removedNodes].some(node => {
+						if (node.nodeType !== 1) return false;
+						const el = node as Element;
+						return el.matches("mark") || !!el.querySelector("mark");
+					}))) this.refreshHighlightComments();
+			});
+			this.commentObserver.observe(content, { childList: true, subtree: true, characterData: true });
+			this.refreshHighlightComments();
+		}
 		this.stopDiagClear = onDiagnosticClear(() => {
 			this.lastCaptureNote = null;
 			this.lastCaptureFacts = {};
 			if (this.noShowTimer) window.clearTimeout(this.noShowTimer);
 			this.noShowTimer = 0;
 		});
-		host.appendChild(this.toolbar.containerEl);
+		host.append(this.toolbar.containerEl, this.highlightPopover.containerEl);
+		this.highlightPopover.setRailHost(this.deps.selectionToolbarHost?.() ?? null);
 		this.toolbar.setRailHost(this.deps.selectionToolbarHost?.() ?? null);
 
 		const doc = this.ownerDoc();
@@ -724,6 +770,7 @@ export class MdSelectionController {
 		// pointer 事件被系统吞掉时它仍在）、**页面转后台**（切走那一刻手指不可能还压着）。
 		// 全部只做「结清手势」这一件事，幂等，重复到达无副作用。
 		const win = doc.defaultView ?? window;
+		win.addEventListener("resize", this.paintSelectionOutline);
 		// 阴性对照 `__UR_BREAK_GATE_COMPAT_RELEASE`：不注册这三条补通道（= 只有 doc 上那两条
 		// pointerup/cancel 收口）⇒ `test:md-selection` 的 P28「touchend 清空后放行」必须变红，
 		// 其余断言必须仍绿 —— 证明这条通道真的有承重，而不是被别的路径顺带覆盖。
@@ -739,6 +786,12 @@ export class MdSelectionController {
 	detach(): void {
 		if (!this.attached) return;
 		this.attached = false;
+		this.commentObserver?.disconnect();
+		this.commentObserver = null;
+		window.cancelAnimationFrame(this.commentFrame);
+		this.commentFrame = 0;
+		this.commentRevision++;
+		this.clearHighlightCommentMarkers();
 		this.stopDiagClear?.();
 		this.stopDiagClear = null;
 		this.lastCaptureNote = null;
@@ -751,6 +804,7 @@ export class MdSelectionController {
 		doc.removeEventListener("keydown", this.onKeyDown, true);
 		doc.removeEventListener("scroll", this.onScroll, true);
 		const win = doc.defaultView ?? window;
+		win.removeEventListener("resize", this.paintSelectionOutline);
 		win.removeEventListener("pointerup", this.onWindowRelease, true);
 		win.removeEventListener("pointercancel", this.onWindowRelease, true);
 		doc.removeEventListener("touchend", this.onTouchRelease, true);
@@ -760,9 +814,12 @@ export class MdSelectionController {
 		if (this.timer) { window.clearTimeout(this.timer); this.timer = 0; }
 		if (this.noShowTimer) { window.clearTimeout(this.noShowTimer); this.noShowTimer = 0; }
 		this.mobile.dispose();
+		clearSelectionOutline(doc, this.selectionOutlineOwner);
 		this.pending = null;
 		this.toolbar.hide();
 		this.toolbar.containerEl.remove();
+		this.hideHighlightEditor();
+		this.highlightPopover.containerEl.remove();
 		this.dismissToolbarOnRelease = null;
 		this.toolbarParked = false;
 		this.toolbarShownAt = 0;
@@ -783,8 +840,158 @@ export class MdSelectionController {
 
 	/** 主动收起（由宿主在某些时机调用，例如切模式、打开别的面板）。 */
 	hide(): void {
+		this.hideHighlightEditor();
 		this.mobile.end();
 		this.toolbar.hide();
+	}
+
+	private syncRailMode(): void {
+		this.deps.onSelectionRailModeChange?.(this.selectionInRail || this.highlightInRail);
+	}
+
+	private hideHighlightEditor(): void {
+		this.highlightClick++;
+		this.highlightPopover.hide();
+	}
+
+	refreshHighlightComments(): void {
+		if (!this.attached || this.commentFrame) return;
+		this.commentRevision++;
+		this.commentFrame = window.requestAnimationFrame(() => {
+			this.commentFrame = 0;
+			void this.renderHighlightComments().catch(error => console.warn("[UNreader] 无法显示 Markdown 批注标记", error));
+		});
+	}
+
+	positionHighlightComments(): void {
+		for (const [mark, { button }] of this.renderedComments) {
+			const line = Array.from(mark.getClientRects()).find(rect => rect.width > 0 && rect.height > 0);
+			if (!line) continue;
+			button.style.setProperty("--ur-comment-marker-left", `${line.width}px`);
+		}
+	}
+
+	private clearHighlightCommentMarkers(keep?: Set<HTMLElement>): void {
+		for (const [mark, { button }] of this.renderedComments) {
+			if (keep?.has(mark)) continue;
+			button.remove();
+			mark.classList.remove("unreader-commented-highlight");
+			this.renderedComments.delete(mark);
+		}
+	}
+
+	private async renderHighlightComments(): Promise<void> {
+		const view = this.deps.view();
+		const path = view?.file?.path;
+		const revision = this.commentRevision;
+		if (!view || !path || modeOf(view) !== "preview") {
+			this.clearHighlightCommentMarkers();
+			return;
+		}
+		const marks = view.contentEl.querySelectorAll<HTMLElement>(".markdown-preview-sizer mark");
+		if (!marks.length) {
+			this.clearHighlightCommentMarkers();
+			return;
+		}
+		const source = await this.readSource(view);
+		if (!this.attached || revision !== this.commentRevision || view.file?.path !== path || modeOf(view) !== "preview") return;
+		const keep = new Set<HTMLElement>();
+		if (source?.includes("<!--unreader:comment:")) {
+			const spans = collectHighlights(source).filter(span => span.comment?.trim());
+			const dem = demark(source);
+			const candidates = new Set(spans.map(span => span.plain.replace(/\s+/g, "")));
+			for (const mark of marks) {
+				if (!mark.isConnected || mark.closest(".internal-embed")) continue;
+				const text = mark.textContent ?? "";
+				if (!candidates.has(text.replace(/\s+/g, ""))) continue;
+				const range = mark.ownerDocument.createRange();
+				range.selectNodeContents(mark);
+				const location = this.resolveRange(source, dem, {
+					text, tokenCount: tokenize(text).length, rect: range.getBoundingClientRect(), range,
+				}, false);
+				const span = spans.find(candidate => location && candidate.contentStart <= location.from && candidate.contentEnd >= location.to);
+				const comment = span?.comment;
+				if (!comment) continue;
+				const anchor = span ? `md:${span.contentStart}:${span.contentEnd}` : null;
+				if (!anchor) continue;
+				keep.add(mark);
+				const existing = this.renderedComments.get(mark);
+				if (existing?.comment === comment && existing.anchor === anchor && existing.button.parentElement === mark) continue;
+				existing?.button.remove();
+				mark.classList.add("unreader-commented-highlight");
+				const button = addHighlightCommentMarker(mark, {
+					comment,
+					quote: span.plain,
+					annotationId: spans.indexOf(span) + 1,
+					index: spans.indexOf(span) + 1,
+					onActivate: () => {
+						if (view.file?.path === path) this.deps.openAnnotation?.(anchor);
+					},
+				});
+				this.renderedComments.set(mark, { button, comment, anchor });
+			}
+		}
+		this.clearHighlightCommentMarkers(keep);
+		this.positionHighlightComments();
+	}
+
+	/** 复用划词的渲染块定位，区分同一句话的不同出现位置。 */
+	openHighlightAt(event: MouseEvent): boolean {
+		const view = this.deps.view();
+		const target = event.target as Element | null;
+		const mark = target?.closest?.("mark");
+		if (event.defaultPrevented || event.button !== 0 || modeOf(view) !== "preview"
+			|| !view?.file || !mark || !view.contentEl.contains(mark)
+			|| target?.closest("a,button") || this.ownerDoc().getSelection()?.toString().trim()) return false;
+		const click = ++this.highlightClick;
+		const path = view.file.path;
+		const range = this.ownerDoc().createRange();
+		range.selectNodeContents(mark);
+		const text = range.toString();
+		const pending = { text, tokenCount: tokenize(text).length, rect: range.getBoundingClientRect(), range };
+		void this.readSource(view).then(source => {
+			if (click !== this.highlightClick || view.file?.path !== path || !mark.isConnected || source == null) return;
+			const location = this.resolveRange(source, demark(source), pending);
+			if (!location) return;
+			const spans = collectHighlights(source);
+			const index = spans.findIndex(span => span.contentStart <= location.from && span.contentEnd >= location.to);
+			const span = spans[index];
+			if (!span) return;
+			this.highlightEdit = { path, source, span };
+			this.toolbar.hide();
+			this.highlightPopover.setAiTools(this.deps.aiTools());
+			this.highlightPopover.showFor({
+				id: index + 1, anchor: `md:${span.contentStart}:${span.contentEnd}`,
+				text: span.plain, color: span.color, comment: span.comment ?? "",
+			}, null, this.deps.bounds());
+		}).catch(() => new Notice("无法读取这条高亮"));
+		return true;
+	}
+
+	private async editExistingHighlight(change: { color?: string; comment?: string; remove?: boolean }): Promise<boolean> {
+		const target = this.highlightEdit;
+		const view = this.deps.view();
+		if (!target || !view || view.file?.path !== target.path || modeOf(view) !== "preview") return false;
+		const { source, path, span } = target;
+		const body = source.slice(span.contentStart, span.contentEnd);
+		const markup = change.color && supportsColorHighlight()
+			? `==${COLOR_EMOJI[change.color] ?? ""}${body}==`
+			: source.slice(span.openStart, span.closeEnd);
+		const comment = change.comment ?? span.comment ?? "";
+		const replacement = change.remove ? body : markup + encodeMdHighlightComment(comment);
+		const next = source.slice(0, span.openStart) + replacement + source.slice(span.annotationEnd);
+		const hold = this.deps.holdScroll?.();
+		// 复核整份快照，防止外部编辑后偏移恰好指向另一条相同的高亮。
+		const result = await applyEditPlan(this.deps.app, view, { from: 0, to: source.length, replacement: next }, source, "vault", path);
+		if (hold) window.requestAnimationFrame(hold);
+		if (!result.ok) {
+			new Notice("笔记已变动，请重新点开这条高亮再试");
+			return false;
+		}
+		const updated = change.remove ? null : collectHighlights(next).find(item => item.openStart === span.openStart);
+		if (this.highlightEdit === target) this.highlightEdit = updated ? { path, source: next, span: updated } : null;
+		this.refreshHighlightComments();
+		return true;
 	}
 
 	/** 自定义命令按钮 → 划词工具条槽（配置变更时全量重推，空数组摘槽）。 */
@@ -819,6 +1026,7 @@ export class MdSelectionController {
 
 	private readonly onSelectionChange = (): void => {
 		if (!this.attached) return;
+		this.paintSelectionOutline();
 		// ③（正文里刚有过选区活动）的**续命点**：必须在 rafId 早退之前 ——
 		// 拖动过程中的高频 selectionchange 会在「已排队」时被整批跳过，而 ③ 就靠它续。
 		this.noteSelectionActivity();
@@ -835,6 +1043,30 @@ export class MdSelectionController {
 			this.rafId = 0;
 			this.scheduleCapture();
 		});
+	};
+
+	/** 原生填充由样式收成透明；这一层只按当前 Range 画虚线边界。 */
+	private paintSelectionOutline = (): void => {
+		if (!this.attached) return;
+		const doc = this.ownerDoc();
+		const view = this.deps.view();
+		const root = view?.contentEl ?? null;
+		let range: Range | null = null;
+		try {
+			const selection = doc.getSelection();
+			if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+				range = selection.getRangeAt(0);
+			}
+		} catch {
+			range = null;
+		}
+		if (!root || !range
+			|| !root.contains(range.startContainer)
+			|| !root.contains(range.endContainer)) {
+			clearSelectionOutline(doc, this.selectionOutlineOwner);
+			return;
+		}
+		showSelectionOutline(doc, this.selectionOutlineOwner, range, this.deps.host());
 	};
 
 	/** pointerup 后再取一次：iOS 上 `selectionchange` 可能先于选区落定。
@@ -856,6 +1088,7 @@ export class MdSelectionController {
 	 *  （不看 target 无条件重采）→ `test:md-selection` 的 P11 必须变红。 */
 	private readonly onPointerUp = (e: PointerEvent): void => {
 		if (!this.attached) return;
+		this.paintSelectionOutline();
 		const shouldPark = this.dismissToolbarOnRelease === e.pointerId;
 		if (shouldPark) this.dismissToolbarOnRelease = null;
 		// 抬手 ⇒ 侧轨立刻恢复可点（拖动选区结束，用户接下来通常就是要按按钮）。
@@ -1194,6 +1427,7 @@ export class MdSelectionController {
 	// ---------- 收口 ----------
 
 	private readonly onPointerDown = (e: PointerEvent): void => {
+		if (!this.highlightPopover.containerEl.contains(e.target as Node | null)) this.hideHighlightEditor();
 		const target = e.target;
 		if (target instanceof Node && this.toolbar.containerEl.contains(target)) return;
 		// 下一次按下正文代表新一轮阅读/选词。被自动收起的旧工具条不再阻止采集。
@@ -1292,6 +1526,7 @@ export class MdSelectionController {
 	 *  scroll 必须忽略（2026-10-11 真机报障：「选完字、键盘弹出、工具条没了」）。
 	 *  settle 窗口过后，用户真正滚动正文仍然正常收起。 */
 	private readonly onScroll = (e: Event): void => {
+		this.paintSelectionOutline();
 		if (!this.toolbar.visible) return;
 		// **工具条自己的横滑带不算「阅读区滚动」**（2026-10-14 单行横滑改版）：
 		// 这条监听挂在 document 的**捕获阶段**（scroll 不冒泡，只有捕获收得到阅读区的滚动），
@@ -1414,7 +1649,7 @@ export class MdSelectionController {
 	 *  ③ **文本搜索**（兜底）：老路子。窗口消歧后仍有多个候选就直接**拒绝** ——
 	 *     静默挑一个是「我点这儿、别处亮了」的根源，宁可不写。
 	 */
-	private resolveRange(src: string, dem: Demarked, pend: Pending): ResolvedRange | null {
+	private resolveRange(src: string, dem: Demarked, pend: Pending, notify = true): ResolvedRange | null {
 		if (pend.editor) {
 			const { from, to } = pend.editor;
 			if (from >= 0 && to <= src.length && to > from) {
@@ -1429,7 +1664,7 @@ export class MdSelectionController {
 			? [lineOffsetAt(src, lineRange[0]), lineOffsetAt(src, lineRange[1] + 1)]
 			: null;
 		const found = resolveSelection(src, dem, pend.text, window);
-		if (!found) {
+		if (!found && notify) {
 			const needle = pend.text.trim();
 			const times = needle ? src.split(needle).length - 1 : 0;
 			new Notice(times > 1

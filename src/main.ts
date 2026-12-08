@@ -1,4 +1,5 @@
 import { migrateAiTools } from "./core/aiTools";
+import { markerDebugOn, setMarkerDebug, markerLog } from "./core/markerDebug";
 import { AI_ICON_NAME, AI_ICON_SVG } from "./ui/aiIcon";
 import { addIcon, Plugin, TFile, Notice, FuzzySuggestModal, MarkdownView, WorkspaceLeaf, Platform, normalizePath, MarkdownRenderer, Component, View } from "obsidian";
 import { DEFAULT_SETTINGS, DEFAULT_APPEARANCE, UNreaderSettings, AppearanceSettings, BookPosition, CustomFont, activeTheme, adoptLegacyAppearance, platformAppearanceDefaults, HIGHLIGHT_COLORS } from "./types";
@@ -27,11 +28,14 @@ import { setCustomFonts, clearCustomFonts } from "./core/engineAdapter";
 import { idleYield } from "./core/idle";
 import { setLang, resolveLang, normalizeLangPref, onLangChange, t, tf, highlightColorLabel, type LangPref } from "./core/i18n";
 import { VIEW_TYPE_UNREADER, UNreaderView, ReaderSelectionInfo } from "./ui/readerView";
+import type { ExternalAnnotationItem } from "./core/engineAdapter";
 import { ResourceManagerModal, type ManagedResource } from "./ui/resourceManagerModal";
 import { collectNeighborFacts } from "./ui/explorerDiag";
 import { readSelectionDiag, clearSelectionDiag } from "./ui/selectionDiag";
 import { ExplorerHeal } from "./ui/explorerHeal";
 import { MdOverlayManager } from "./ui/mdOverlay";
+import { PdfReading } from "./ui/pdfReading";
+import { isPdfFile } from "./core/pdfLibrary";
 import { AddFeedModal, DeleteFeedModal, FeedManagerModal, ImportOpmlModal, RenameFeedModal } from "./ui/feedModals";
 import type { DiscoveredFeed } from "./core/feedParser";
 import { FeedStore } from "./core/feedStore";
@@ -240,6 +244,7 @@ export default class UNreaderPlugin extends Plugin {
 	/** markdown 阅读视图叠加层（进度条 / 章节目录条 / 沉浸会话）。
 	 *  插件不接管 .md —— 只寄生在官方阅读模式视图上，见 ui/mdOverlay.ts 文件头。 */
 	mdOverlay: MdOverlayManager | null = null;
+	pdfReading: PdfReading | null = null;
 	/** 进度库 / 预设库的就绪 Promise。
 	 *
 	 *  onload 里**同步发起**这两库的初始化、不等它们落盘（见 onload 注释），
@@ -587,7 +592,7 @@ export default class UNreaderPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("delete", f => {
 			const bookshelfChanged = this.pruneBookshelfPaths(f.path);
 			const notesChanged = this.pruneMarkdownNotePaths(f.path);
-			this.bookIdentity.detach(f.path);
+			this.bookIdentity.detach(f.path, true);
 			if (!bookshelfChanged && !notesChanged) return;
 			void this.persistData();
 			if (bookshelfChanged) this.refreshBookshelfPanels();
@@ -697,6 +702,17 @@ export default class UNreaderPlugin extends Plugin {
 		explorerHeal.start();
 		this.register(() => explorerHeal.stop());
 
+		const pdfReading = new PdfReading(this);
+		pdfReading.start();
+		this.pdfReading = pdfReading;
+		this.register(() => pdfReading.stop());
+		this.registerObsidianProtocolHandler("unreader-pdf", params => {
+			const id = Number(params.annotation);
+			if (/^book-[a-z0-9-]+$/i.test(params.book ?? "") && Number.isSafeInteger(id) && id > 0) {
+				void pdfReading.openReference(params.book!, id);
+			}
+		});
+
 		// markdown 阅读视图叠加层（进度条 / 章节目录条 / 沉浸）：只寄生官方阅读模式
 		// 视图，.md 文件本身仍由 Obsidian 原生编辑器管理（不注册扩展名、不进书架）。
 		// 格式开关（设置 → 阅读格式）关掉 Markdown 时整个叠加层不启动 —— .md 照常
@@ -767,7 +783,7 @@ export default class UNreaderPlugin extends Plugin {
 			} catch { /* ignore */ }
 			if (leaf.view instanceof UNreaderView) this.updateNativeSidebarContext(leaf.view.getNativeSidebarContext(), leaf);
 			else if (leaf.view instanceof MarkdownView) this.updateNativeSidebarContext(this.mdOverlay?.getNativeSidebarContext(leaf) ?? null, leaf);
-			else this.updateNativeSidebarContext(null, leaf);
+			else this.updateNativeSidebarContext(this.pdfReading?.getNativeSidebarContext(leaf) ?? null, leaf);
 			this.syncNativeSidebarToolbarButtons();
 			// 笔记阅读计时：Markdown 笔记走的是**官方**阅读模式（不是我们的视图），
 			// 所以「正在读哪篇笔记」只能从活动叶子推。
@@ -810,6 +826,22 @@ this.registerCommands();
 			name: t("cmdOpenBook"),
 			callback: () => {
 				void this.openBookPicker();
+			},
+		});
+		// 批注图标诊断面板（iPad/手机没有控制台，诊断信息画到屏幕上供截图）。
+		this.addCommand({
+			id: "toggle-marker-debug",
+			name: "诊断：批注图标（屏幕面板）",
+			callback: () => {
+				const next = !markerDebugOn();
+				setMarkerDebug(next);
+				if (next) {
+					markerLog("on", "诊断已开启 —— 翻到有批注的页面，面板会显示图标状态")
+					new Notice("批注图标诊断已开启：翻到有批注的页面，屏幕下方会出现诊断面板")
+				} else {
+					document.getElementById("unreader-marker-debug-panel")?.remove()
+					new Notice("批注图标诊断已关闭")
+				}
 			},
 		});
 		// 命令统一用 callback 而非 checkCallback：命令面板回车执行时会再做一次
@@ -884,7 +916,10 @@ this.registerCommands();
 		this.addCommand({
 			id: "toggle-toc",
 			name: t("cmdToggleToc"),
-			callback: () => withReader(view => view.toggleTocPanel()),
+			callback: () => {
+				if (this.pdfReading?.toggleTocOnActiveLeaf()) return;
+				withReader(view => view.toggleTocPanel());
+			},
 		});
 		// markdown 阅读视图的沉浸会话：只作用于官方阅读模式视图（不碰 .md 文件本身，
 		// 见 ui/mdOverlay.ts）。沿用「callback + 运行时兜底 + Notice」习惯，必不静默。
@@ -913,7 +948,7 @@ this.registerCommands();
 		this.addCommand({
 			id: "add-bookmark",
 			name: t("cmdAddBookmark"),
-			callback: () => withReader(view => view.openBookmarkModal()),
+			callback: () => withReader(view => view.addReadingBookmark()),
 		});
 		// 选区翻译（M2，经 UNagent 桥）：取选区走 getSelectionForExternal —— 与三方
 		// 插件同一接口（含 10s lastExcerpt 兜底与脚注气泡内选区优先）。
@@ -938,6 +973,7 @@ this.registerCommands();
 				id: `highlight-selection-${color.name}`,
 				name: tf("cmdHighlightSelection", { color: highlightColorLabel(color.name, color.label) }),
 				callback: () => {
+					if (this.pdfReading?.highlightOnActiveLeaf(color.name)) return;
 					const reader = this.getActiveReader();
 					if (reader) {
 						reader.highlightCurrentSelection(color.name);
@@ -956,7 +992,10 @@ this.registerCommands();
 		this.addCommand({
 			id: "toggle-full-immersion",
 			name: t("cmdToggleFullImmersion"),
-			callback: () => withReader(view => view.toggleFullImmersion()),
+			callback: () => {
+				if (this.pdfReading?.toggleImmersionOnActiveLeaf()) return;
+				withReader(view => view.toggleFullImmersion());
+			},
 		});
 		// 诊断：把缓冲里的日志一键导出到库根（等价于 设置 → 诊断 → 保存到库，
 		// 但不必进设置页翻找——排查闭环里这一步会被反复做）。
@@ -1149,6 +1188,7 @@ this.registerCommands();
 	refreshAppearanceEverywhere(): void {
 		try { this.getActiveReader()?.refreshAppearance(); } catch { /* 没有打开的阅读器 */ }
 		this.mdOverlay?.refreshAppearanceAll();
+		this.pdfReading?.settingsChanged();
 	}
 
 	/** 自定义按钮的统一命令执行入口（侧栏 / 划词两条按钮路共用）。
@@ -1169,6 +1209,16 @@ this.registerCommands();
 			new Notice(`命令执行失败：${commandId}`);
 			debugLog.info("[custom-buttons] executeCommandById threw", String(err));
 		}
+	}
+
+	/** 打开本插件设置页。阅读器、PDF 增强层和 Markdown 轨共用这一入口。 */
+	openPluginSettings(): void {
+		const setting = (this.app as unknown as {
+			setting?: { open: () => void; openTabById: (id: string) => void };
+		}).setting;
+		if (!setting) return;
+		setting.open();
+		setting.openTabById("unreader");
 	}
 
 	/** 命令是否仍注册着（置灰判据）。listCommands 优先，退回读 commands 字典，
@@ -1197,6 +1247,7 @@ this.registerCommands();
 			}
 		} catch { /* ignore */ }
 		this.mdOverlay?.refreshCustomButtonsAll();
+		this.pdfReading?.syncCustomButtons();
 	}
 
 	/** 确保当前数据根下的插件目录存在（根 + `Data/` 容器 + 数据子目录）。
@@ -1272,6 +1323,7 @@ this.registerCommands();
 		try {
 			await Promise.all([
 				this.bookIdentity.flush(),
+				this.pdfReading?.library.flush(),
 				this.feedStore.flushOrThrow(),
 				this.readingStats.flush(),
 			]);
@@ -1345,6 +1397,7 @@ this.registerCommands();
 			this.resourceStore.init().catch(e => console.warn("[UNreader] 共享资源库重建失败", e)),
 			this.feedStore.init().catch(e => console.warn("[UNreader] 订阅库重建失败", e)),
 		]);
+		this.pdfReading?.rebindStorage();
 		this.automationApi = null;
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_UNREADER)) {
 			if (!(leaf.view instanceof UNreaderView)) continue;
@@ -1685,6 +1738,37 @@ this.registerCommands();
 		return this.getActiveReader()?.getSelectionForExternal() ?? null;
 	}
 
+	/** 开放接口（UNagent bot 批注调用）：把草稿批注交给阅读器在 iframe 内画装饰
+	 *  （批注行底色 + 数字角标），并随翻页/重排自动重放。
+	 *
+	 *  宿主在 iframe 外物理上画不进章节正文 —— 这条通道是唯一路径。整份替换，传空
+	 *  数组即清空。**不落盘、不进 UNreader 自己的标注列表**：bot 批注是发给 AI 的
+	 *  草稿引用，与用户的高亮/批注是两套数据。
+	 *  用法：`app.plugins.plugins.unreader?.setExternalAnnotations?.([...])` */
+	setExternalAnnotations(items: readonly ExternalAnnotationItem[]): void {
+		this.getActiveReader()?.setExternalAnnotations(items);
+	}
+
+	/** 开放接口：某条外部批注此刻在宿主坐标系里的矩形（批注面板定位用）。 */
+	getExternalAnnotationRects(id: string): { left: number; top: number; right: number; bottom: number }[] {
+		return this.getActiveReader()?.getExternalAnnotationRects(id) ?? [];
+	}
+
+	/** 开放接口：三方插件订阅「用户点了草稿批注角标」。返回退订函数。 */
+	onExternalAnnotationClick(listener: (id: string) => void): () => void {
+		this.externalAnnotationListeners.add(listener);
+		return () => { this.externalAnnotationListeners.delete(listener) };
+	}
+
+	/** 引擎侧角标被点中：转给订阅的三方插件（readerView 的 onExternalAnnotationClick）。 */
+	notifyExternalAnnotationClick(id: string): void {
+		for (const listener of Array.from(this.externalAnnotationListeners)) {
+			try { listener(id) } catch { /* 单个订阅者抛错不影响其他订阅者 */ }
+		}
+	}
+
+	private externalAnnotationListeners = new Set<(id: string) => void>();
+
 	/** 兼容入口：既有命令/快捷键继续可用，但只打开独立侧栏，不动正文阅读内容。 */
 	async openReader(): Promise<void> {
 		await this.openSidePanel();
@@ -1705,6 +1789,11 @@ this.registerCommands();
 	}
 
 	private findLiveNativeAnnotationContext(key: string): NativeSidebarContext | null {
+		if (key.startsWith("book:")) {
+			const path = key.slice("book:".length);
+			const context = this.pdfReading?.getNativeSidebarContextForPath(path);
+			if (context?.key === key) return context;
+		}
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_UNREADER)) {
 			if (!(leaf.view instanceof UNreaderView)) continue;
 			const context = leaf.view.getNativeSidebarContext();
@@ -1782,7 +1871,7 @@ this.registerCommands();
 	private markdownAnnotationData(source: string): AnnotationFileData {
 		return {
 			highlights: collectHighlights(source).map((span, index) => ({
-				id: index + 1, color: span.color, anchor: `md:${span.contentStart}:${span.contentEnd}`, text: span.plain,
+				id: index + 1, color: span.color, anchor: `md:${span.contentStart}:${span.contentEnd}`, text: span.plain, comment: span.comment,
 			})),
 			bookmarks: [],
 		};
@@ -1928,7 +2017,7 @@ this.registerCommands();
 			const span = collectHighlights(source).find((item, index) => item.plain === expected.text
 				&& `md:${item.contentStart}:${item.contentEnd}` === expected.anchor);
 			if (!span) { new Notice("这条高亮已变化，请刷新后再操作"); await this.refreshNativeSidebarAnnotationTarget(info.key); return; }
-			const plan = { from: span.openStart, to: span.closeEnd, replacement: source.slice(span.contentStart, span.contentEnd) };
+			const plan = { from: span.openStart, to: span.annotationEnd, replacement: source.slice(span.contentStart, span.contentEnd) };
 			const expectedSource = source.slice(plan.from, plan.to);
 			const result = sourceMode && view
 				? await applyEditPlan(this.app, view, plan, expectedSource, "auto", info.filePath)
@@ -2045,7 +2134,7 @@ this.registerCommands();
 		if (leaf.view instanceof UNreaderSidebarView) return this.nativeSidebarContext ?? this.getActiveReader()?.getNativeSidebarContext() ?? null;
 		if (leaf.view instanceof UNreaderView) return leaf.view.getNativeSidebarContext();
 		if (leaf.view instanceof MarkdownView) return this.mdOverlay?.getNativeSidebarContext(leaf) ?? null;
-		return null;
+		return this.pdfReading?.getNativeSidebarContext(leaf) ?? null;
 	}
 
 	/** 取（必要时创建 / 跨侧迁移）原生侧栏标签，并保证它落在 `side` 这一侧。
@@ -2242,6 +2331,13 @@ this.registerCommands();
 		}
 		// revealLeaf 会展开左侧栏并选中这个标签；等待它完成，避免工具栏状态先于界面落地。
 		await this.app.workspace.revealLeaf(leaf);
+			// 新侧栏视图的 onOpen 可能晚于 ensureSideLeaf 返回；首次创建后再落一次目标页，
+			// 否则 openSidePanel("annotations") 会被 onOpen 的默认书架页覆盖。
+			if (leaf.view instanceof UNreaderSidebarView) {
+				leaf.view.setContext(nextContext);
+				if (targetMode === "annotations") leaf.view.setAnnotationTarget(nextContext);
+				leaf.view.showMode(targetMode, mode !== undefined && mode !== "annotations");
+			}
 		this.app.workspace.setActiveLeaf(leaf, { focus: true });
 		this.syncNativeSidebarToolbarButtons();
 	}
@@ -2271,11 +2367,12 @@ this.registerCommands();
 			if (leaf.view instanceof UNreaderView) leaf.view.syncNativeSidebarToolbarButtons();
 		}
 		this.mdOverlay?.syncNativeSidebarToolbarButtons();
+		this.pdfReading?.syncNativeSidebarToolbarButtons();
 	}
 
 	refreshNativeSidebarAnnotations(key?: string): void {
 		const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_UNREADER_SIDEBAR)[0];
-		if (key && this.nativeSidebarAnnotationTarget?.key === key) {
+		if (key && this.nativeSidebarAnnotationTarget?.key === key && this.nativeSidebarAnnotationTarget.kind !== "pdf") {
 			void this.refreshNativeSidebarAnnotationTarget(key);
 			return;
 		}
@@ -2378,19 +2475,47 @@ this.registerCommands();
 
 	async openBookFromNativeSidebar(path: string, navigationIntent?: number): Promise<void> {
 		const file = this.app.vault.getFileByPath(path);
-		if (!(file instanceof TFile) || !isReaderBookFile(file) || !isBookExtEnabled(file.extension, this.settings.disabledFormats)) {
+		if (!(file instanceof TFile) || (!isReaderBookFile(file) && !isPdfFile(file)) || !isBookExtEnabled(file.extension, this.settings.disabledFormats)) {
 			new Notice("这本书不存在，或当前阅读格式已关闭");
 			return;
 		}
 		const key = `book:${file.path}`;
 		await this.openNativeSidebarCard(key, async () => {
 			const leaf = await this.openBook(file);
+			if (isPdfFile(file)) {
+				const context = leaf ? await this.pdfReading?.waitForNativeSidebarContext(leaf, key) : null;
+				if (!leaf || !context) return false;
+				this.updateNativeSidebarContext(context, leaf);
+				return true;
+			}
 			if (!leaf || !(leaf.view instanceof UNreaderView)) return false;
 			return leaf.view.waitForNativeSidebarSource(key);
 		}, navigationIntent);
 	}
 
 	async openAnnotationsFromNativeSidebar(key: string): Promise<void> {
+		if (key.startsWith("book:")) {
+			const file = this.app.vault.getFileByPath(key.slice("book:".length));
+			if (isPdfFile(file)) {
+				const live = this.findLiveNativeAnnotationContext(key);
+				const liveLeaf = live
+					? this.app.workspace.getLeavesOfType("pdf").find(candidate => this.pdfReading?.getNativeSidebarContext(candidate)?.key === key) ?? null
+					: null;
+				let leaf: WorkspaceLeaf | null = null;
+				let context = live;
+				if (!context) {
+					leaf = await this.openBook(file);
+					context = leaf && this.pdfReading ? await this.pdfReading.waitForNativeSidebarContext(leaf, key) : null;
+				}
+				if (!context) {
+					new Notice("PDF 阅读器尚未准备好，请稍后重试");
+					return;
+				}
+				this.updateNativeSidebarContext(context, liveLeaf ?? leaf ?? undefined);
+				await this.openSidePanel("annotations", context);
+				return;
+			}
+		}
 		const sequence = ++this.nativeSidebarAnnotationSequence;
 		const info = await this.resolvedNativeAnnotationBrowseInfo(key);
 		if (!info) {
@@ -2417,6 +2542,23 @@ this.registerCommands();
 				new Notice("读取标注失败；原文不会被打开");
 			}
 		}
+	}
+
+	/** 正文批注图标统一入口：必要时打开原生侧栏，再让已打开的标注页滚到目标卡片。 */
+	async openAnnotationInNativeSidebar(key: string, anchor: string): Promise<void> {
+		const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_UNREADER_SIDEBAR)[0];
+		if (leaf?.view instanceof UNreaderSidebarView
+			&& leaf.view.getPanelMode() === "annotations"
+			&& this.nativeSidebarAnnotationTarget?.key === key) {
+			await this.app.workspace.revealLeaf(leaf);
+			this.app.workspace.setActiveLeaf(leaf, { focus: true });
+			leaf.view.revealAnnotation(anchor);
+			this.syncNativeSidebarToolbarButtons();
+			return;
+		}
+		await this.openAnnotationsFromNativeSidebar(key);
+		const opened = this.app.workspace.getLeavesOfType(VIEW_TYPE_UNREADER_SIDEBAR)[0];
+		if (opened?.view instanceof UNreaderSidebarView) opened.view.revealAnnotation(anchor);
 	}
 
 	async openFeedEntryFromNativeSidebar(feedId: string, entryId: string, navigationIntent?: number): Promise<void> {
@@ -2532,6 +2674,7 @@ this.registerCommands();
 	 *  `setViewState` 强指。注意本视图的 file 挂在 state **顶层**（见 readerView.setState），
 	 *  不是官方 `FileView` 的 `state.state` 形状。 */
 	async openBook(file: TFile): Promise<WorkspaceLeaf | null> {
+		if (isPdfFile(file)) return this.pdfReading?.openFromShelf(file) ?? null;
 		// 隔离墙（core/fileGate.ts）：阅读视图只吃自己注册过的格式。`openBook` 既是对外
 		// 开放接口（UNagent 等三方插件会调），也是书架 / 笔记卡跳转的出口，传进来的可能是
 		// 任何 TFile —— 引擎对未知格式只会抛错并停在空态，这里当场拒绝，不把文件喂进去。

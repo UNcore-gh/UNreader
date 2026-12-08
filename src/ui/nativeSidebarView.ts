@@ -159,6 +159,10 @@ export class UNreaderSidebarView extends ItemView {
 		this.panel?.refreshAnnotations();
 	}
 
+	revealAnnotation(anchor: string): void {
+		this.panel?.revealHighlight(anchor);
+	}
+
 	setAnnotationLoading(key: string | null, title?: string, error?: string): void { this.panel?.setAnnotationLoading(key, title, error); }
 
 	setAnnotationTarget(target: NativeSidebarContext | null): void {

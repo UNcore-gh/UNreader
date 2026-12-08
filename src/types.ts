@@ -466,6 +466,8 @@ export interface UNreaderSettings {
 	 *  文档里不存在时退回全文。分段计算**排除阅读视图底部的反向链接区域**（那不是
 	 *  正文）。读法：整数 clamp 到 0-6，非法值回 0。 */
 	mdOverlayProgressScope?: number
+	/** PDF 顶部进度条：0 = 全文，1–6 = 对应目录层级。 */
+	pdfProgressScope?: number
 	/** markdown 阅读视图叠加层：右缘章节浮动目录条（**默认开**）。数据源是视图内
 	 *  渲染出来的标题元素（H1∪H2，无 H1 降级 H2∪H3），与阅读器的 SideNav 同一组件。 */
 	mdOverlayShowTocRail?: boolean
@@ -597,6 +599,7 @@ export const DEFAULT_SETTINGS: UNreaderSettings = {
 	},
 	mdOverlayShowProgress: true,
 	mdOverlayProgressScope: 0,
+	pdfProgressScope: 1,
 	mdOverlayShowTocRail: true,
 	mdOverlayImmersive: true,
 	markdownNoteRecent: [],

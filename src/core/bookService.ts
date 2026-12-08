@@ -9,16 +9,15 @@ import { isHtmlExt } from "./htmlBook";
  *  **HTML/HTM 已摘出书架**（2026-10-01 产品决策：插件对 html 只做「阅读强化」，
  *  不当书管理），但双击仍进阅读器 —— `registerExtensions` 与 `BOOK_MIME` 里
  *  保留 html/htm，`isHtmlBookFile` / `makeHtmlBook` 通道不受本白名单影响。
- *  PDF 已整体移除——Obsidian 核心内置 PDF 查看器且占用了 `pdf` 扩展名，
- *  插件无法在文件浏览器里成为默认打开方式，为它自建渲染通道属重复建设。
+ *  PDF 只加入书架，由 Obsidian 原生查看器打开。
  *  Markdown 同理不进书架，且不注册扩展名（由 Obsidian 原生编辑器管理）。 */
-const BOOK_EXTS = new Set(["epub", "mobi", "azw3", "txt"]);
+const BOOK_EXTS = new Set(["epub", "mobi", "azw3", "txt", "pdf"]);
 
 /** 书籍管理界面展示的格式白名单（按用户可读顺序书写）：设置页文案与空态提示都读它。
  *  **这是书架的唯一事实来源**，`BOOK_EXTS` 只是它在扫描时的形态。
  *  ⚠️ 书架白名单 ≠ 扩展名注册表：`main.ts` 的 `registerExtensions` 还含 html/htm
  *  （双击进阅读器），两份清单各有语义，改任一处都要检查另一处。 */
-export const SUPPORTED_BOOK_FORMATS = ["EPUB", "AZW3", "MOBI", "TXT"] as const;
+export const SUPPORTED_BOOK_FORMATS = ["EPUB", "AZW3", "MOBI", "TXT", "PDF"] as const;
 
 /** 该扩展名（不含点，大小写不限）是不是插件支持的书。 */
 export function isSupportedBookExt(ext: string): boolean {
@@ -235,7 +234,7 @@ function collectBookFiles(plugin: UNreaderPlugin, alphabetical: boolean): TFile[
 		.filter(f => BOOK_EXTS.has(f.extension.toLowerCase()))
 		// 阅读格式管理（设置 → 阅读格式）：被用户关掉的格式不进任何列表（书架 /
 		// 打开书籍 / 已移除书籍同源）。文件与进度数据不动，重新打开即回来。
-		.filter(f => isBookExtEnabled(f.extension, plugin.settings.disabledFormats))
+		.filter(f => f.extension.toLowerCase() === "pdf" || isBookExtEnabled(f.extension, plugin.settings.disabledFormats))
 		.filter(f => f.stat.size > 0)
 		.filter(f => !(f.extension.toLowerCase() === "txt" && DIAG_TXT.test(f.basename)))
 		.filter(f => !excluded(f.path));

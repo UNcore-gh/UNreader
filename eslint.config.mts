@@ -7,6 +7,9 @@ export default defineConfig(
 		// 作者本机 .workbuddy 内有未纳入 tsconfig 的临时诊断脚本；只排除脚本文件，
 		// 保留目录内其余文件的既有处理范围。
 		'.workbuddy/*.mjs',
+		// 根目录临时 CDP 探针（本机连 Obsidian 实测用）：不进打包、不在 tsconfig
+		// 项目服务里，纳入 lint 只会报「project service 找不到该文件」的假错。
+		'.probe-*.mjs',
 		'node_modules',
 		'out',
 		'.perf/**',

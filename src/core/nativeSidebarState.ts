@@ -17,7 +17,7 @@ export function resolveNativeSidebarCardIntent(input: NativeSidebarCardIntentInp
 
 /** 首次展开按当前内容类型选列表；用户明确选过页后保留他的选择。 */
 export function resolveNativeSidebarPickerMode(input: {
-	contentKind: "book" | "feed" | "markdown" | null;
+	contentKind: "book" | "feed" | "markdown" | "pdf" | null;
 	savedMode: unknown;
 	hasSavedMode: boolean;
 	feedsEnabled: boolean;

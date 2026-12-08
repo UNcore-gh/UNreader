@@ -94,7 +94,7 @@ function movableNames(): string[] {
 const PROGRESS_RE = /-[0-9a-f]{8}\.json$/i;
 /** 书架白名单同款口径（html 已摘出书架，见 bookService.BOOK_EXTS）；
  *  这里只影响「Books 目录里有没有书」的自愈证据判定。 */
-const BOOK_EXT = /\.(epub|mobi|azw3|txt)$/i;
+const BOOK_EXT = /\.(epub|mobi|azw3|txt|pdf)$/i;
 const FONT_EXT = /\.(ttf|otf|woff2?)$/i;
 
 /** 名字像不像被改名后的我们：默认根下的 `UNreader 2` / `UNreader-1` / `unreader_backup`，

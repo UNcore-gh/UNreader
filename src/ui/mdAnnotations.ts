@@ -13,8 +13,8 @@
  *    实例、不跟随写盘，拿它现算会出现「删了但列表原样回来」（见 sourceOf 注释）；
  *  · anchor 编码源码区间 `md:<contentStart>:<contentEnd>`，供宿主跳转（宿主有
  *    renderer.sections / CM6 坐标，能从偏移定位到渲染节或编辑器行）；
- *  · 不支持书签 / 评论 / 页码（书签区恒空、评论按钮由 isCommentEnabled=false 藏掉、
- *    页码胶囊在 getPageForAnchor 返回 null 时自动隐藏），不留死按钮。
+ *  · 书签区恒空，评论在正文点击高亮后编辑，侧栏在这里读出评论；
+ *    页码胶囊在 getPageForAnchor 返回 null 时隐藏。
  */
 
 import { MarkdownView, Notice, type App } from "obsidian";
@@ -115,11 +115,12 @@ export class MdAnnotationAdapter {
 			color: sp.color,
 			anchor: `${ANCHOR_PREFIX}${sp.contentStart}:${sp.contentEnd}`,
 			text: sp.plain,
+			comment: sp.comment,
 		}));
 		return { highlights, bookmarks: [] };
 	}
 
-	/** 评论能力位：md 官方高亮没有旁车评论落点。 */
+	/** 评论编辑通过正文的高亮工具轨，列表只展示。 */
 	commentEnabled(): boolean {
 		return false;
 	}
@@ -180,7 +181,7 @@ export class MdAnnotationAdapter {
 		if (!sp) return false;
 		const body = src.slice(sp.contentStart, sp.contentEnd);
 		// 区间是整个 `==...==`（含首尾标记），替换成裸正文即「去高亮」。
-		const plan = { from: sp.openStart, to: sp.closeEnd, replacement: body };
+		const plan = { from: sp.openStart, to: sp.annotationEnd, replacement: body };
 		const expected = src.slice(plan.from, plan.to);
 		const res = await applyEditPlan(this.deps.app, view, plan, expected, channel, path);
 		if (!res.ok) {

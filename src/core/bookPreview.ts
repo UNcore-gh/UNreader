@@ -136,8 +136,12 @@ function firstTxtExcerpt(text: string): string | null {
 }
 
 async function buildPreview(app: App, file: TFile): Promise<BookPreview> {
-	const buffer = await app.vault.readBinary(file);
 	const ext = file.extension.toLowerCase();
+	if (ext === "pdf") {
+		const { title, author } = titleFromFileName(file.name);
+		return { coverUrl: null, excerpt: null, title: title || null, author: author || null };
+	}
+	const buffer = await app.vault.readBinary(file);
 	if (ext === "txt") {
 		const { text } = decodeTxt(buffer);
 		const fallback = titleFromFileName(file.name || "未命名");

@@ -196,6 +196,8 @@ const STRINGS = {
 		fmtDescAzw3: "KF8 格式的 AZW3 电子书（重排阅读）。关闭后不再注册 .azw3 打开方式，书架也不再列出。",
 		fmtNameTxt: "TXT 纯文本",
 		fmtDescTxt: "纯文本电子书（自动识别并切分章节后重排）。关闭后不再注册 .txt 打开方式，书架也不再列出。",
+		fmtNamePdf: "PDF 阅读增强",
+		fmtDescPdf: "使用 Obsidian 原生查看器。关闭后隐藏 UNreader 的阅读控件和标注，保留书架和续读。",
 		fmtNameHtml: "HTML 网页",
 		fmtDescHtml: "本地 HTML/HTM 网页文件（只做阅读强化，不进书架）。关闭后不再注册 .html / .htm 打开方式。",
 		fmtNameMd: "Markdown 笔记",
@@ -279,7 +281,7 @@ const STRINGS = {
 		/* ── 书籍格式 ─────────────────────────────────────────── */
 		secFormats: "支持格式",
 		formatNote:
-			"EPUB / MOBI / AZW3 / TXT / 本地 HTML / RSS。PDF 已整体移除。",
+			"EPUB / MOBI / AZW3 / TXT / PDF / 本地 HTML / RSS。",
 
 		/* ── Notice / 通用动作 ───────────────────────────────── */
 		ok: "好",
@@ -360,7 +362,7 @@ const STRINGS = {
 		shelfSecTitle: "书架",
 		shelfFormatsName: "收录的格式",
 		shelfFormatsDesc:
-			"书架与「打开书籍」只列出 {formats}。HTML、PDF、Markdown、FB2 等不进书籍管理界面 —— 文件在文件树中原样保留，其中 HTML 双击仍会用 UNreader 阅读（只是不再当作书管理）。",
+			"书架与「打开书籍」收录 {formats}。PDF 由 Obsidian 原生查看器打开。本地 HTML 可从文件列表打开。",
 		shelfFollowObsidianName: "跟随 Obsidian 的排除文件夹",
 		shelfFollowObsidianDesc:
 			"把官方「设置 → 文件与链接 → 排除文件」里的条目也用来过滤书架。官方那边加一条（如某个附件或资料目录），书架里就少一批书 —— 当前官方共 {count} 条排除项。排除只影响书籍列表：文件本身、阅读进度与标注都不受影响。",
@@ -675,6 +677,8 @@ const STRINGS = {
 		fmtDescAzw3: "KF8 AZW3 books (reflowed while reading). When off, .azw3 is no longer registered for opening and the bookshelf stops listing it.",
 		fmtNameTxt: "TXT plain text",
 		fmtDescTxt: "Plain-text books (chapters are detected and split, then reflowed). When off, .txt is no longer registered for opening and the bookshelf stops listing it.",
+		fmtNamePdf: "PDF enhancements",
+		fmtDescPdf: "Uses Obsidian’s built-in viewer. Turning this off hides UNreader controls and highlights, while keeping the bookshelf and reading position.",
 		fmtNameHtml: "HTML pages",
 		fmtDescHtml: "Local HTML/HTM pages (reading enhancement only; never listed on the bookshelf). When off, .html / .htm are no longer registered for opening.",
 		fmtNameMd: "Markdown notes",
@@ -759,7 +763,7 @@ const STRINGS = {
 		/* ── Formats ──────────────────────────────────────────── */
 		secFormats: "Supported formats",
 		formatNote:
-			"EPUB / MOBI / AZW3 / TXT / local HTML / RSS. PDF support was removed entirely.",
+			"EPUB / MOBI / AZW3 / TXT / PDF / local HTML / RSS.",
 
 		/* ── Notices / generic actions ────────────────────────── */
 		ok: "OK",
@@ -852,7 +856,7 @@ const STRINGS = {
 		shelfSecTitle: "Bookshelf",
 		shelfFormatsName: "Recognised formats",
 		shelfFormatsDesc:
-			"The bookshelf and “Open book” only list {formats}. HTML, PDF, Markdown, FB2 and the like do not appear in book management — the files stay in the file tree as they are, and opening an HTML file twice still reads it in UNreader (it is just no longer managed as a book).",
+			"The bookshelf and “Open book” list {formats}. PDFs open in Obsidian’s built-in viewer. Local HTML files open from the file explorer.",
 		shelfFollowObsidianName: "Follow Obsidian's excluded folders",
 		shelfFollowObsidianDesc:
 			"Also use the entries from Obsidian's “Settings → Files & links → Excluded files” to filter the shelf. Add one over there (an attachment or materials folder, say) and a batch of books disappears from the shelf — Obsidian currently has {count} exclusion(s). Exclusion only affects the book list: the files themselves, your reading progress and annotations are untouched.",

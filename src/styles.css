@@ -148,7 +148,7 @@
 .unreader-root.is-full-immersion .unreader-translate-card,
 .unreader-root.is-full-immersion .unreader-appearance-panel,
 .unreader-root.is-full-immersion .unreader-ai-panel,
-.unreader-root.is-full-immersion .unreader-bookmark-inline,
+.unreader-root.is-full-immersion .unreader-bookmark-inline:not(.is-open),
 .unreader-root.is-full-immersion .unreader-chapter-hint {
 	display: none;
 	pointer-events: none;
@@ -252,12 +252,11 @@
 	transition: top 0.3s ease-in-out, left 0.3s ease-in-out, height 0.3s ease-in-out, color 0.15s ease;
 }
 
-/* 页首动画期间，脚本逐帧把灯绳 / 进度条贴到页首当前位置；两者自身不能再用 0.3s
-   过渡追逐移动目标，否则会落后半拍。跟随结束即移除此类，其他工具栏与抽屉不动。 */
-.unreader-root.is-header-following .unreader-immersion-switch,
-.unreader-md-root.is-header-following .unreader-immersion-switch,
-.unreader-root.is-header-following .unreader-progress,
-.unreader-md-root.is-header-following .unreader-progress {
+/* 页首动画期间，使用脚本逐帧测得的坐标。按钮命中区、竖线和三道横线必须同时
+   改变尺寸与位置，否则内部图形会继续用自己的过渡追赶已经移动的命中区。 */
+:is(.unreader-root, .unreader-md-root).is-header-following .unreader-immersion-switch,
+:is(.unreader-root, .unreader-md-root).is-header-following .unreader-immersion-switch-pull > span,
+:is(.unreader-root, .unreader-md-root).is-header-following .unreader-progress {
 	transition: none;
 }
 
@@ -371,6 +370,13 @@
 	}
 	.unreader-immersion-switch.is-pulling .unreader-immersion-switch-pull {
 		animation: none;
+	}
+	/* 左缘侧边工具栏与拉绳共用同一条系统偏好：直接落到终态，不做滑行动画。
+	   用带宿主的高特异性覆盖 actions 基础过渡（实现档只改 opacity 延迟变量）。 */
+	.unreader-root .unreader-actions,
+	.unreader-md-root .unreader-actions,
+	.unreader-pdf-chrome .unreader-pdf-rails {
+		transition: none;
 	}
 }
 
@@ -737,7 +743,9 @@ body .unreader-body {
 	opacity: 0.45;
 	pointer-events: auto;
 	transform: translateX(calc(-100% + 6px)) translateY(-50%);
-	transition: opacity 0.18s ease, transform 0.2s ease;
+	/* 进入收起态时，透明度等位移走完再切到把手的 0.45 —— 否则关闭第一帧会先暗一下，
+	   再开始往左滑。基础规则里 opacity 的延迟是 0s，所以唤出时会立刻恢复实体。 */
+	--ur-actions-opacity-delay: 0.3s;
 }
 
 /* chrome-hidden 时主动悬停/聚焦把手，仍可展开按钮排；其特异性高于隐藏态规则。 */
@@ -854,15 +862,26 @@ body .unreader-body {
 /* 手机上官方底栏显隐会改变阅读容器的高度。浮动轨直接锚定可视屏幕，
    不再依赖容器的 50% 高度；这样页首/底栏动画只改变宿主布局，不带动轨道。
    目录最大高度按「可视屏幕扣除约 80px 原生 chrome 后的 75%」估算，并保留
-   160px 的绝对短屏余量；工具栏内部滚动规则沿用桌面。 */
+   160px 的绝对短屏余量；工具栏内部滚动规则沿用桌面。
+
+   ⚠️ **`top` 必须用 `50%` 而不是 `50dvh`（2026-12-08 iPad 报障）**：
+   官方 `.workspace-leaf { contain: strict !important }`（obsidian.asar 实测）
+   ⇒ leaf 会成为 `position: fixed` 后代的**包含块**。于是 `50dvh`（视口单位）
+   的原点不是屏幕顶而是 **leaf 顶**：iPad 上 leaf 顶在标签栏之下（手机 leaf 顶≈
+   屏幕顶，所以一直没暴露），轨道中心被整体下推 leafTop 那么多 ⇒ 屏幕上看就是
+   「上边距大、下边距小」。`50%` 相对包含块（leaf）解析 ⇒ 落在 leaf 正中，
+   上下留白天然相等。已用无头 Chromium 实证：leafTop=100 时 `50dvh` 中心 690
+   （视口中心 590）、`50%` 中心 640（leaf 中心 640）。
+   `max-height` 里的 `100dvh`/`75dvh` 同理改成 `100%`/`75%`，否则在 leaf 比
+   视口矮的 iPad 上会按屏幕高度算、轨道被撑得比正文区还高。 */
 body.is-phone .unreader-root .unreader-actions,
 body.is-tablet .unreader-root .unreader-actions,
 body.is-phone .unreader-md-root .unreader-actions,
 body.is-tablet .unreader-md-root .unreader-actions {
 	position: fixed;
-	top: 50dvh;
+	top: 50%;
 	margin-top: 0;
-	max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 96px);
+	max-height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 96px);
 }
 
 body.is-phone .unreader-root .unreader-nav-nodes,
@@ -870,9 +889,10 @@ body.is-tablet .unreader-root .unreader-nav-nodes,
 body.is-phone .unreader-md-root .unreader-nav-nodes,
 body.is-tablet .unreader-md-root .unreader-nav-nodes {
 	position: fixed;
-	top: 50dvh;
+	top: 50%;
 	margin-top: 0;
-	max-height: min(calc(75dvh - 60px), calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 160px));
+	/* md 侧由 syncProgressTop 写对称留白口径；未写时沿用原兜底（相对 leaf）。 */
+	max-height: var(--ur-nav-max-height, min(calc(75% - 60px), calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 160px)));
 }
 
 .unreader-nav-nodes .unreader-nav-cluster {
@@ -2234,14 +2254,14 @@ body:not(.is-phone) .unreader-continuous {
 	display: flex;
 	flex-direction: column;
 	align-items: stretch;
-	/* 紧凑档（2026-10-14 用户「工具栏太大，让它紧凑一点」）：内边距 6/8 → 5/7，
-	   与下面按钮 26、色点 16、行距 5 一起把这一条从 392×44 收到 344×38（实测值，
-	   390 手机档因此从两行变一行）。 */
-	padding: 5px 7px;
-	background-color: var(--background-secondary);
-	border: 1px solid var(--background-modifier-border);
-	border-radius: var(--radius-m);
-	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.08);
+	/* UNagent 划词胶囊：32px 外壳、2px 内边距、2px 间距，28px 圆形图标按钮。 */
+	height: 32px;
+	padding: 2px;
+	background-color: var(--ai-surface, var(--background-primary));
+	border: 0;
+	border-radius: 999px;
+	box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08), 0 8px 22px rgba(0, 0, 0, 0.14);
+	overflow: hidden;
 	visibility: hidden;
 	opacity: 0;
 	transform: translateY(3px) scale(0.98);
@@ -2265,13 +2285,13 @@ body:not(.is-phone) .unreader-continuous {
    但命中测试会把它算作容器自身 ⇒ `mdSelection.onPointerDown` 的
    「点在工具条子树里 ⇒ 放行」判据直接生效，既不 hide 也不落光标。
    只在 `.is-mobile` 下开：桌面用鼠标，没有这层误触，别白白挡住正文 8px。 */
-body.is-mobile .unreader-selection-toolbar::before {
+body.is-mobile .unreader-selection-toolbar:not(.is-comment-open)::before {
 	/* 外扩命中圈必须在按钮之下，不能盖住滚动内容的点击。 */
 	z-index: -1;
 	content: "";
 	position: absolute;
 	inset: -8px;
-	border-radius: calc(var(--radius-m) + 8px);
+	border-radius: calc(999px + 8px);
 	background: transparent;
 }
 
@@ -2279,7 +2299,7 @@ body.is-mobile .unreader-selection-toolbar::before {
 	display: flex;
 	align-items: center;
 	justify-content: flex-start;
-	gap: 5px;
+	gap: 2px;
 	/* **单行 + 左右滑动**，不再是多行换行（2026-10-14 用户：「按钮多的话会变成多行，
 	   这个设计改一下，弄成可以左右滑动按钮的方式」）。
 	   历史：2026-10-11 那条报障（「移动端按钮被截断、滑动又滑不动」）当时的修法是
@@ -2307,7 +2327,7 @@ body.is-mobile .unreader-selection-toolbar::before {
 	display: flex;
 	align-items: center;
 	justify-content: flex-start;
-	gap: 5px;
+	gap: 2px;
 	flex: 1 1 auto;
 	min-width: 0;
 	overflow-x: auto;
@@ -2334,7 +2354,7 @@ body.is-mobile .unreader-selection-toolbar::before {
 .unreader-selbar-pinned {
 	display: flex;
 	align-items: center;
-	gap: 5px;
+	gap: 2px;
 	flex: 0 0 auto;
 }
 
@@ -2343,7 +2363,7 @@ body.is-mobile .unreader-selection-toolbar::before {
 .unreader-selbar-colors {
 	display: flex;
 	align-items: center;
-	gap: 5px;
+	gap: 2px;
 	flex: 0 0 auto;
 }
 
@@ -2355,19 +2375,54 @@ body.is-mobile .unreader-selection-toolbar::before {
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	width: 26px;
-	height: 26px;
-	min-width: 26px;
-	min-height: 26px;
+	box-sizing: border-box;
+	width: 28px !important;
+	height: 28px !important;
+	min-width: 28px !important;
+	min-height: 28px !important;
+	margin: 0;
+	padding: 0 !important;
 	flex: 0 0 auto;
-	border-radius: var(--radius-s);
-	color: var(--text-muted);
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-normal);
+	appearance: none;
+	-webkit-appearance: none;
 	cursor: pointer;
 	transition: background-color 100ms ease, color 100ms ease;
 }
 
 .unreader-selbar-btn:hover {
-	background-color: var(--background-modifier-hover);
+	background-color: color-mix(in srgb, var(--interactive-accent) 9%, var(--ai-surface, var(--background-primary)));
+	color: var(--text-normal);
+}
+
+/* 「高亮」入口：图标负责识别，右下角色点负责告诉用户当前会用哪种颜色。 */
+.unreader-selbar-highlight {
+	position: relative;
+}
+
+.unreader-selbar-highlight-chip {
+	position: absolute;
+	right: 4px;
+	bottom: 4px;
+	width: 6px;
+	height: 6px;
+	border: 1px solid color-mix(in srgb, var(--background-primary) 88%, transparent);
+	border-radius: 50%;
+	box-sizing: border-box;
+	pointer-events: none;
+}
+
+.unreader-selbar-highlight .svg-icon {
+	width: 16px;
+	height: 16px;
+	transform: translate(-1px, -1px);
+}
+
+.unreader-selbar-comment-entry {
 	color: var(--text-normal);
 }
 
@@ -2457,8 +2512,8 @@ body.is-mobile .unreader-selection-toolbar::before {
 }
 
 .unreader-selbar-btn .svg-icon {
-	width: 15px;
-	height: 15px;
+	width: 16px;
+	height: 16px;
 	flex: 0 0 auto;
 }
 
@@ -2468,10 +2523,10 @@ body.is-mobile .unreader-selection-toolbar::before {
    原生 `title` 提示。 */
 .unreader-selbar-divider {
 	width: 1px;
-	height: 14px;
+	height: 16px;
 	min-width: 1px;
 	flex: 0 0 auto;
-	margin: 0 2px;
+	margin: 0 1px;
 	background-color: var(--background-modifier-border);
 }
 
@@ -2505,10 +2560,11 @@ body.is-mobile .unreader-selection-toolbar::before {
 }
 
 .unreader-selbar-dot {
-	width: 16px;
-	height: 16px;
-	min-width: 16px;
-	min-height: 16px;
+	width: 18px;
+	height: 18px;
+	min-width: 18px;
+	min-height: 18px;
+	box-sizing: border-box;
 	flex: 0 0 auto;
 	border-radius: 50%;
 	cursor: pointer;
@@ -2920,7 +2976,7 @@ body.is-tablet .unreader-anno-panel.is-open ~ .unreader-empty {
 	display: grid;
 	grid-auto-rows: 1fr;
 	gap: 8px;
-	padding: 0 10px 12px;
+	padding: 0 2px 12px;
 }
 
 /* 书架卡片的外壳（grid 两列 / 内边距 / 圆角 / 阴影环 / hover / active / is-current）
@@ -3404,6 +3460,30 @@ body.is-tablet .unreader-anno-panel.is-open ~ .unreader-empty {
 	user-select: text;
 }
 
+/* 高亮内容文字跟 Obsidian 正文同字号（2026-12-02）
+   官方正文（`.markdown-preview-view` / `.markdown-source-view`）用的就是
+   `--font-text-size` + `--line-height-normal`；抽屉此前直接吃阅读器外观的
+   `--anno-font-size`（默认 17px / 1.65），比 Obsidian 正文（默认 16px / 1.5）
+   明显偏大。高亮卡片的摘录与只读批注一起覆盖：同一张卡片里的批注必须与它
+   引用的高亮正文逐像素同字号；书签名、页码、标签、按钮与标题继续沿用各自
+   原有的字号层级；字体仍走 `--anno-font-family`（阅读器字体设置），
+   不改变 2026-10-12 已确认的「高亮侧栏字体跟随插件设置」契约。
+   选择器带到 `.unreader-anno-row--highlight`，三处复用同一内容块的宿主
+   （阅读器抽屉 / 原生侧栏 / Markdown 叠加层）会一起生效。 */
+.unreader-anno-row--highlight .unreader-anno-excerpt {
+	font-size: var(--font-text-size, 16px);
+	line-height: var(--line-height-normal, 1.5);
+}
+
+/* 只读批注正文与同卡片的摘录同一口径（2026-12-03）：字号/行高逐档跟随
+   Obsidian 正文，而不是阅读器外观的 `--anno-font-size`。批注自己的背景、
+   内边距、截断与展开能力仍由下方 `.unreader-anno-comment` 基础规则负责；
+   编辑态 textarea 保持 UNagent 同款，不受这条影响。 */
+.unreader-anno-row--highlight .unreader-anno-comment {
+	font-size: var(--font-text-size, 16px);
+	line-height: var(--line-height-normal, 1.5);
+}
+
 .unreader-anno-excerpt::selection,
 .unreader-anno-comment::selection {
 	background-color: var(--interactive-accent);
@@ -3425,6 +3505,7 @@ body.is-tablet .unreader-anno-panel.is-open ~ .unreader-empty {
 	-webkit-line-clamp: 2;
 	-webkit-box-orient: vertical;
 	overflow: hidden;
+	white-space: pre-wrap;
 	word-break: break-word;
 }
 
@@ -3869,14 +3950,17 @@ body.is-mobile .unreader-kb-safe .modal {
 		0 2px 8px rgba(0, 0, 0, 0.10),
 		0 8px 18px rgba(0, 0, 0, 0.08);
 	opacity: 0;
-	/* 与官方移动端 chrome 同节奏：opacity 0.2s / transform 0.3s ease-in-out
-	   （`.is-phone .view-header`、`.mobile-navbar`）。此前是 220ms —— 滑动显隐时
-	   功能轨比原生底栏早到 80ms，读起来是「两拨东西各自动」。 */
+	/* 显隐只动位移，不做透明度过渡：收起态只露 6px 时，若 opacity 也在同一拍里
+	   淡入，用户先看到的是一小块「亮起来的边」再开始移动，观感像一个独立的小动画，
+	   而不是整条工具栏从侧边被拉出 / 推回。透明度只按状态静态分档（半隐藏 0.8 /
+	   完全展开 0.95），位移统一用抽屉缓动，来回都沿同一条路径。 */
 	/* margin-top 承载「可用区中心偏移」。它必须和 transform 同步过渡：
 	   页首滑下时可用区中心会下移，若 margin-top 瞬时跳变，
 	   工具栏看起来就是「向右下窜」而不是水平滑入。 */
 	/* margin-top 不参与过渡：点按唤出时工具栏只向右滑出，纵向直接落在最终避让位。 */
-	transition: opacity 0.2s ease-in-out, transform 0.3s ease-in-out, left 0.3s ease-in-out, box-shadow 0.15s ease;
+	--ur-actions-opacity-delay: 0s;
+	transition: opacity 0s var(--ur-actions-opacity-delay), transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), left 0.3s ease-in-out, box-shadow 0.15s ease;
+	will-change: transform;
 }
 
 /* 悬停热区：向漏出段右侧与上下扩展的透明判定区（仅半隐藏态存在），
@@ -3982,6 +4066,18 @@ body.is-mobile .unreader-kb-safe .modal {
 .unreader-actions :is(.unreader-nav-action, .unreader-selbar-btn).is-active {
 	background-color: var(--background-modifier-active-hover);
 	color: var(--text-accent);
+}
+
+/* 自定义命令被移除 / 对应插件停用时，按钮仍保留（位置稳定）但不可执行。 */
+.unreader-actions .unreader-nav-action.is-disabled {
+	opacity: 0.42;
+	cursor: default;
+}
+
+.unreader-actions .unreader-nav-action:focus-visible,
+.unreader-actions-trigger:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 1px;
 }
 
 /* 星标（Feed 文章收藏）：已收藏时把描边星填实。lucide 给的 `fill="none"` 是**表现属性**，
@@ -5234,7 +5330,7 @@ body.is-tablet .unreader-feed-action .svg-icon {
 	display: grid;
 	grid-auto-rows: 1fr;
 	gap: 8px;
-	padding: 0 10px 14px;
+	padding: 0 2px 14px;
 }
 
 /* 外壳（grid 两列 / 内边距 / 圆角 / 阴影环 / hover / active / is-current）与另两类卡片
@@ -5911,11 +6007,6 @@ body.is-tablet .unreader-podcast-time {
 	overflow-wrap: anywhere;
 }
 
-body.is-phone .unreader-feed-list {
-	padding-left: 8px;
-	padding-right: 8px;
-}
-
 body.is-phone .unreader-feed-toolbar,
 body.is-phone .unreader-feed-filter {
 	padding-left: 10px;
@@ -6435,33 +6526,32 @@ body.theme-dark .unreader-anno-row:hover {
 	color: var(--text-muted);
 }
 
-/* ---------- 6. 标注评论：从「工具条里挤出来的输入框」改成弹框 ---------- */
-/* 用户原话：「优化当前项目标注功能的输入框。现在这个标注框有些太丑了，样式要简约大方。
-   可以直接将其做成一个弹框。」
-
-   改法（**不改容器 DOM 契约**）：两个浮层（正文选中工具条 / 高亮浮窗）在评论编辑区展开
-   时给容器加 `.is-comment-open`，把这一格从「工具条旁边长出来的一小块」变成**居中的
-   弹框**：容器自身底色/描边/投影清零，内容换成背板（`.unreader-comment-scrim`，
-   挡住正文但看得见轮廓）+ 卡片（标题行 / 引用行 / 输入区 / 取消·保存）。
-   为什么沿用同一个容器而不是新建一个独立的浮层：定位、键盘重排（`boundsResolver` +
-   `subscribeKeyboardGeometry`）、「编辑期不许被背景活动收走」这几条既有契约全部挂在
-   容器上，换容器等于把这些回归面整体重写一遍（见上方两条评论编辑区注释与
-   `npm run test:comment-mobile` / `test:comment-relocate`）。 */
+/* ---------- 6. 批注：UNagent 同款浮层 / 手机底部 sheet ---------- */
+/* 两个浮层（正文选中工具条 / 高亮浮窗）在批注编辑区展开时给容器加
+   `.is-comment-open`。容器仍复用原位，从而保留 bounds 现测、键盘订阅与
+   「编辑期不被背景活动收走」三条契约；外观改为 UNagent 的
+   「标题行动作 + textarea」结构，不再有遮罩、引用行或底部按钮栏。 */
 
 .unreader-selection-toolbar.is-comment-open,
 .unreader-highlight-popover.is-comment-open {
+	display: flex;
+	flex-direction: column;
+	box-sizing: border-box;
+	width: min(320px, calc(100% - 16px));
+	height: auto;
+	max-height: calc(100% - 16px);
 	padding: 0;
-	background: transparent;
-	border: none;
-	box-shadow: none;
-	overflow: visible;
+	overflow: hidden;
+	background: var(--ai-surface, var(--ur-surface, var(--background-primary)));
+	border: 0;
+	border-radius: 12px;
+	box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08), 0 10px 28px rgba(0, 0, 0, 0.14);
+	transform-origin: center bottom;
 }
 
-/* 背板：`inset` 给一个远超任何窗口的负值，让它铺满 `.unreader-body`
-   （body 是 position:relative + overflow:hidden，正好把它裁在阅读区里，
-   不会盖到 Obsidian 自己的页首/侧栏）。z-index:-1 让它在容器自己的层叠上下文里
-   排到内容之下（容器是 z-index:30 的层叠上下文，所以整块仍压在正文之上）。 */
+/* 兼容旧 DOM：新批注面板不再创建整屏遮罩。 */
 .unreader-comment-scrim {
+	display: none !important;
 	position: absolute;
 	inset: -4000px;
 	z-index: -1;
@@ -6477,24 +6567,23 @@ body.theme-dark .unreader-anno-row:hover {
 	pointer-events: auto;
 }
 
-/* 评论卡片 = 弹框本体（圆角 14、近白面、双层投影 —— 与其余浮层同一套） */
+/* 批注面板 = 标题行 + textarea；与 UNagent 的 AnnotationOverlay 同构。 */
 .unreader-selbar-comment {
 	position: relative;
-	width: min(430px, calc(100vw - 44px));
+	display: flex;
+	flex-direction: column;
+	width: 100%;
 	max-width: 100%;
-	padding: 12px 14px 12px;
-	gap: 10px;
-	background-color: var(--ur-surface);
-	border-radius: var(--ur-radius-lg);
-	box-shadow: var(--ur-on-scrim-shadow);
+	min-height: 0;
+	padding: 0;
+	gap: 0;
+	background: transparent;
+	border-radius: 0;
+	box-shadow: none;
 	box-sizing: border-box;
 }
 
-/* 极窄可用区（手机横屏 / iPad 分屏 + 键盘，可用高度 < 240px）：卡片自身的固定开销
-   （标题行 + 引用行 + 按钮行 + 内边距与行距）就要吃掉 ~150px，硬压输入区只会把按钮行
-   顶到键盘下面。所以先让**引用行退场**、内边距与行距各收一档 —— 输入框与按钮行才是
-   必须留住的。档位由 `fitCommentHeight` 施加（`is-tight` 与它写的内联 min/max-height
-   是一对，收起时必须一起清，见 `resetCommentMetrics`）。 */
+/* 兼容旧 DOM：新面板不再进入 is-tight 档，高度只压 textarea。 */
 .unreader-selbar-comment.is-tight {
 	padding: 10px 12px;
 	gap: 8px;
@@ -6504,43 +6593,93 @@ body.theme-dark .unreader-anno-row:hover {
 	display: none;
 }
 
-/* 标题行：左侧写清「在给什么写评论」，右侧一个关闭键（与取消等价） */
+/* 标题行：左侧「批注」身份，右侧保存 / 删除 / 关闭。 */
 .unreader-comment-head {
 	display: flex;
+	flex: 0 0 auto;
 	align-items: center;
+	justify-content: space-between;
 	gap: 8px;
+	padding: 10px 8px 2px 14px;
 	min-width: 0;
+}
+
+.unreader-comment-heading {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.unreader-comment-heading-icon {
+	display: inline-flex;
+	flex: 0 0 auto;
+	width: 15px;
+	height: 15px;
+	color: var(--text-muted);
+}
+
+.unreader-comment-heading-icon .svg-icon {
+	width: 15px;
+	height: 15px;
 }
 
 .unreader-comment-title {
 	flex: 1 1 auto;
 	min-width: 0;
-	font-size: var(--font-ui-small);
+	font-size: 14px;
 	font-weight: 600;
+	line-height: 1.3;
 	color: var(--text-normal);
 }
 
-.unreader-comment-close {
+.unreader-comment-actions {
 	display: flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 2px;
+}
+
+.unreader-comment-action {
+	display: flex;
+	flex: 0 0 auto;
 	align-items: center;
 	justify-content: center;
-	width: 24px;
-	height: 24px;
-	flex: 0 0 auto;
-	border-radius: var(--ur-radius-sm);
+	box-sizing: border-box;
+	width: 28px !important;
+	height: 28px !important;
+	min-width: 28px !important;
+	min-height: 28px !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	border: 0 !important;
+	border-radius: 6px;
+	background: transparent !important;
+	box-shadow: none !important;
 	color: var(--text-muted);
+	appearance: none;
+	-webkit-appearance: none;
 	cursor: pointer;
 	transition: background-color 120ms ease, color 120ms ease;
 }
 
-.unreader-comment-close:hover {
-	background-color: var(--ur-accent-soft);
+.unreader-comment-action:hover {
+	background-color: var(--background-modifier-hover) !important;
+	color: var(--text-normal);
+}
+
+.unreader-comment-delete:hover {
+	color: var(--text-error);
+	background: color-mix(in srgb, var(--text-error) 12%, transparent) !important;
+}
+
+.unreader-comment-save {
 	color: var(--text-accent);
 }
 
-.unreader-comment-close .svg-icon {
-	width: 14px;
-	height: 14px;
+.unreader-comment-action .svg-icon {
+	width: 16px;
+	height: 16px;
 }
 
 /* 被标注的原文：两行截断 + 强调色竖条。弹框把正文压暗了，这一行是「别写错地方」的锚点。 */
@@ -6561,28 +6700,34 @@ body.theme-dark .unreader-anno-row:hover {
 	display: none;
 }
 
-/* 输入区：面板底 + 极淡内描边；聚焦时强调色描边 + 3px 光环（与插件里所有输入框同口径） */
+/* 输入区：完全融进面板，透明、无边框，聚焦也不加描边。 */
 .unreader-selection-toolbar .unreader-hl-pop-comment,
 .unreader-highlight-popover .unreader-hl-pop-comment {
+	display: block;
+	flex: 1 1 auto;
 	width: 100%;
-	min-height: 88px;
-	max-height: 200px;
-	padding: 9px 11px;
+	min-height: 96px;
+	max-height: 35vh;
+	margin: 0;
+	padding: 0 14px 12px;
 	resize: none;
-	font-size: var(--font-ui-small);
-	line-height: 1.6;
-	background-color: var(--ur-surface-soft);
-	border: 1px solid var(--background-modifier-border);
-	border-radius: var(--ur-radius);
+	font: inherit;
+	font-size: 14px;
+	line-height: 1.5;
+	background: transparent;
+	border: 0;
+	border-radius: 0;
 	color: var(--text-normal);
 	box-sizing: border-box;
+	box-shadow: none;
+	overflow-y: auto;
 }
 
 .unreader-selection-toolbar .unreader-hl-pop-comment:focus,
 .unreader-highlight-popover .unreader-hl-pop-comment:focus {
-	background-color: var(--ur-surface);
-	border-color: color-mix(in srgb, var(--interactive-accent) 55%, transparent);
-	box-shadow: var(--ur-focus-ring);
+	background: transparent;
+	border: 0;
+	box-shadow: none;
 	outline: none;
 }
 
@@ -6600,20 +6745,84 @@ body.theme-dark .unreader-anno-row:hover {
 }
 
 body.theme-dark .unreader-selbar-comment {
-	background-color: var(--ur-surface);
+	background-color: transparent;
 }
 
-/* 移动端：弹框贴键盘之上（bounds 已裁掉键盘与键盘上方的原生栏，居中即在其内），
-   宽度收到视口内，圆角略降一档 —— 小屏上 14px 圆角吃掉的行宽太显眼。 */
-body.is-phone .unreader-selbar-comment,
-body.is-tablet .unreader-selbar-comment {
-	width: min(430px, calc(100vw - 28px));
-	border-radius: var(--ur-radius);
+/* 手机批注：全宽底部 sheet。外壳透明，用 ::after 画连续底面、圆角和投影；
+   底部留白 = max(8px, 安全区)，键盘打开时收掉并贴键盘上沿。 */
+.unreader-selection-toolbar.is-comment-open.is-phone-sheet,
+.unreader-highlight-popover.is-comment-open.is-phone-sheet {
+	width: 100% !important;
+	max-width: none;
+	max-height: min(70vh, 420px);
+	overflow: visible;
+	border-radius: 12px 12px 0 0;
+	background: transparent;
+	box-shadow: none;
+	isolation: isolate;
+	padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
 }
 
-body.is-phone .unreader-selection-toolbar .unreader-hl-pop-comment,
-body.is-phone .unreader-highlight-popover .unreader-hl-pop-comment {
-	min-height: 76px;
+.unreader-selection-toolbar.is-comment-open.is-phone-sheet::after,
+.unreader-highlight-popover.is-comment-open.is-phone-sheet::after {
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 0;
+	bottom: -100vh;
+	z-index: -1;
+	background: var(--ai-surface, var(--ur-surface, var(--background-primary)));
+	border-top: 1px solid var(--background-modifier-border);
+	border-radius: 12px 12px 0 0;
+	box-shadow: 0 -2px 6px rgba(0, 0, 0, 0.06), 0 -10px 28px rgba(0, 0, 0, 0.12);
+	pointer-events: none;
+}
+
+.unreader-selection-toolbar.is-comment-open.is-phone-sheet.is-keyboard-open,
+.unreader-highlight-popover.is-comment-open.is-phone-sheet.is-keyboard-open {
+	padding-bottom: 0;
+}
+
+.unreader-selection-toolbar.is-phone-sheet .unreader-comment-head,
+.unreader-highlight-popover.is-phone-sheet .unreader-comment-head {
+	padding: 4px 8px 0 14px;
+	min-height: 44px;
+}
+
+.unreader-selection-toolbar.is-phone-sheet .unreader-comment-action,
+.unreader-highlight-popover.is-phone-sheet .unreader-comment-action {
+	width: 40px !important;
+	height: 40px !important;
+	min-width: 40px !important;
+	min-height: 40px !important;
+	border-radius: 6px;
+}
+
+.unreader-selection-toolbar.is-phone-sheet .unreader-comment-action:active,
+.unreader-highlight-popover.is-phone-sheet .unreader-comment-action:active {
+	transform: scale(0.88);
+}
+
+.unreader-selection-toolbar.is-phone-sheet .unreader-hl-pop-comment,
+.unreader-highlight-popover.is-phone-sheet .unreader-hl-pop-comment {
+	flex: 0 1 auto;
+	min-height: 0;
+	max-height: min(40vh, 240px);
+	padding: 6.8px 2px;
+	font-size: 16px;
+	line-height: 1.4;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	-webkit-appearance: none;
+	appearance: none;
+	-webkit-overflow-scrolling: touch;
+}
+
+body.is-tablet .unreader-selection-toolbar.is-comment-open,
+body.is-tablet .unreader-highlight-popover.is-comment-open {
+	width: min(320px, calc(100% - 16px));
+	border-radius: 12px;
 }
 
 /* ---------- 选区翻译卡片（M2，UNagent 桥）：与评论弹框同族的贴底卡片 ----------
@@ -7786,7 +7995,7 @@ body.theme-dark {
 	display: grid;
 	grid-auto-rows: 1fr;
 	gap: 8px;
-	padding: 0 10px 12px;
+	padding: 0 2px 12px;
 }
 
 /* 置顶组：超过 5 条时由 JS 写 max-height（实测前 5 张卡片高度），组内滚动看更多。
@@ -8493,10 +8702,17 @@ body:not(.is-phone) .unreader-md-view .view-header {
 .unreader-md-root .unreader-anno-panel,
 .unreader-md-root .unreader-appearance-panel,
 .unreader-md-root .unreader-selection-toolbar,
+.unreader-md-root .unreader-highlight-popover,
 .unreader-md-root .unreader-ai-panel,
 .unreader-md-root .unreader-translate-card,
+.unreader-md-root .unreader-search,
 .unreader-md-root .unreader-actions {
 	pointer-events: auto;
+}
+
+/* 把评论背板裁在当前阅读区，避免它让外层标签变成可滚动容器。 */
+.unreader-md-root:has(> .unreader-highlight-popover.is-comment-open) {
+	overflow: clip;
 }
 
 /* 手机 md 视图：AI 和外观面板共用贴底布局。桌面/平板那套「左缘 54px + 垂直居中」
@@ -8687,7 +8903,7 @@ body:not(.is-phone) .unreader-md-root .unreader-anno-panel {
 .unreader-md-root.chrome-hidden .unreader-actions:not(.is-pinned):not(.is-expanded):not(.is-panel-open):not(.is-selection-mode):not(:hover):not(:focus-within) {
 	opacity: 0.45;
 	transform: translateX(calc(-100% + 6px)) translateY(-50%);
-	transition: opacity 0.18s ease, transform 0.2s ease;
+	--ur-actions-opacity-delay: 0.3s;
 }
 
 .unreader-md-root.chrome-hidden .unreader-actions:hover,
@@ -8973,23 +9189,12 @@ body.theme-dark .unreader-native-sidebar > .unreader-anno-panel.is-open {
 	outline-offset: -2px;
 }
 
-/* 书架 / RSS / 笔记卡片仍保留独立边框和阴影；外围面板透明，卡片由 Obsidian
-   侧栏底色承载。卡片外沿贴齐列表，文字留 8px 内距；所有描边和投影都取宿主主题值。 */
+/* 原生侧栏的列表铺满容器，三类卡片各留 4px 外边距，避免描边贴住侧栏边线。 */
 .unreader-native-sidebar .unreader-shelf-card,
 .unreader-native-sidebar .unreader-feed-card,
 .unreader-native-sidebar .unreader-note-card {
 	min-width: 0;
-	/* 左右各留 8px（2026-10-17 二调）：列表容器左右无内距，卡片描边原来直接压在
-	   侧栏左右边界线上，默认主题下两条线叠在一起（用户报「看起来不好看」）。
-	   首版给了 4px，用户反馈「太拥挤」⇒ 加到 8px。
-	   8px 是与标注行**视觉对齐**后的值，不是拍脑袋：`.unreader-anno-list` 自带
-	   `padding: 0 4px` + `.unreader-anno-row` 的 `margin: 4px 4px 8px` = 标注行描边
-	   离边线也是 8px。同一侧栏里两种缩进会看得出错位，所以以标注行为准。
-	   上下仍是 4px（用户只提左右）。 */
-	margin: 4px 8px;
-	/* 2026-10-17 三调：原 `8px 0` 左右内距是 **0** —— 标题 / 缩略图 / 底栏动作钮
-	   全部直接压在卡片描边上（用户报「内容和边框之间太拥挤」）。左右补到 10px，
-	   与上下同值；内容距侧栏边线 = margin 8 + padding 10 = 18px。 */
+	margin: 4px;
 	padding: 10px;
 	border: 1px solid var(--background-modifier-border);
 	border-radius: var(--radius-m, 8px);
@@ -9326,8 +9531,11 @@ body.is-tablet .unreader-card-action {
 	pointer-events: auto !important;
 }
 
+/* 选区模式只留「操作工具条」本身：划词工具条与点高亮后的编辑工具条都算，
+   原阅读按钮整组退场。漏掉后者的后果是高亮工具条被这一条当成普通按钮 display:none
+   —— 尺寸全 0、点了高亮什么都不出现（2026-12-02 实测 0×0）。 */
 .unreader-actions.is-selection-mode .unreader-actions-trigger,
-.unreader-actions.is-selection-mode .unreader-actions-panel > :not(.unreader-selection-toolbar) {
+.unreader-actions.is-selection-mode .unreader-actions-panel > :not(.unreader-selection-toolbar):not(.unreader-highlight-popover) {
 	display: none;
 }
 
@@ -9348,7 +9556,27 @@ body.is-tablet .unreader-card-action {
  transition: none !important;
 }
 
-.unreader-selection-toolbar.is-rail-mode {
+/* 划词/高亮工具条不参与「拖拽隐藏」：它们是松手后才 showFor 的操作条，划选过程中
+   本就还没显示，把它们一起压住只会造成「选中文字时看不到工具条、取消选中才冒出来」
+   （iPad 真机报障）。尤其 rail 模式下工具条挂在 .unreader-actions 内，父轨被打标记后
+   上面的 `*` 规则会连同它一起隐藏。这里逐层恢复工具条自身与整棵子树。 */
+:is(.unreader-root, .unreader-md-root).is-selection-dragging
+ [data-ur-selection-chrome] .unreader-selection-toolbar.is-rail-mode,
+:is(.unreader-root, .unreader-md-root).is-selection-dragging
+ [data-ur-selection-chrome] .unreader-highlight-popover.is-rail-mode,
+:is(.unreader-root, .unreader-md-root).is-selection-dragging
+ [data-ur-selection-chrome] .unreader-selection-toolbar.is-rail-mode *,
+:is(.unreader-root, .unreader-md-root).is-selection-dragging
+ [data-ur-selection-chrome] .unreader-highlight-popover.is-rail-mode * {
+ visibility: visible !important;
+ opacity: .95 !important;
+ pointer-events: auto !important;
+}
+
+/* 轨内模式（两条工具条共用）：划词工具条与高亮编辑工具条都挂进左缘功能轨，
+   正文上不再出现任何浮动工具栏。 */
+.unreader-selection-toolbar.is-rail-mode,
+.unreader-highlight-popover.is-rail-mode {
 	position: relative;
 	inset: auto;
 	z-index: auto;
@@ -9358,6 +9586,7 @@ body.is-tablet .unreader-card-action {
 	width: 100%;
 	min-width: 0;
 	max-width: 100%;
+	height: auto;
 	/* 与主轨共用外壳及按钮区内边距；扣除两层留白，关闭钮仍落在命中盒内。 */
 	max-height: max(0px, calc(var(--ur-actions-max-height, calc(100dvh - 96px)) - calc(10 * var(--ur-u)) - 2px));
 	padding: 0;
@@ -9373,7 +9602,8 @@ body.is-tablet .unreader-card-action {
 	pointer-events: auto;
 }
 
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-row {
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-row,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-row {
 	flex: 1 1 auto;
 	flex-direction: column;
 	align-items: stretch;
@@ -9383,7 +9613,17 @@ body.is-tablet .unreader-card-action {
 	max-height: 100%;
 }
 
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-scroll {
+/* 轨内不是 UNagent 胶囊：这里跟左缘主工具栏同一套 6u 触控尺寸。 */
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-btn,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-btn {
+	width: calc(24 * var(--ur-u)) !important;
+	height: calc(24 * var(--ur-u)) !important;
+	min-width: calc(24 * var(--ur-u)) !important;
+	min-height: calc(24 * var(--ur-u)) !important;
+}
+
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-scroll,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-scroll {
 	flex: 1 1 auto;
 	flex-direction: column;
 	align-items: center;
@@ -9402,7 +9642,9 @@ body.is-tablet .unreader-card-action {
 .unreader-selection-toolbar.is-rail-mode .unreader-selbar-pinned,
 .unreader-selection-toolbar.is-rail-mode .unreader-selbar-colors,
 .unreader-selection-toolbar.is-rail-mode .unreader-selbar-custom-wrap,
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-custom {
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-custom,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-pinned,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-colors {
 	flex-direction: column;
 	align-items: center;
 	justify-content: flex-start;
@@ -9411,7 +9653,8 @@ body.is-tablet .unreader-card-action {
 
 /* 按钮、图标、分隔线直接使用上方主功能轨的共用规则，不另设放大尺寸。
    色点采用相同的按钮盒，透明边缘在盒内留出与图标相当的色芯。 */
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-dot {
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-dot,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-dot {
 	width: calc(24 * var(--ur-u));
 	min-width: calc(24 * var(--ur-u));
 	height: calc(24 * var(--ur-u));
@@ -9421,15 +9664,24 @@ body.is-tablet .unreader-card-action {
 	background-clip: padding-box;
 }
 
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-dot:hover {
+/* 选中色环收进按钮盒，窄轨和放大档位也不会突出边缘。 */
+:is(.unreader-selection-toolbar, .unreader-highlight-popover).is-rail-mode .unreader-selbar-dot.is-active {
+	outline-width: calc(1.5 * var(--ur-u));
+	outline-offset: calc(-3 * var(--ur-u));
+}
+
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-dot:hover,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-dot:hover {
 	transform: none;
 }
 
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-tools {
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-tools,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-tools {
 	align-items: center;
 }
 
-.unreader-selection-toolbar.is-rail-mode .unreader-selbar-ai-menu {
+.unreader-selection-toolbar.is-rail-mode .unreader-selbar-ai-menu,
+.unreader-highlight-popover.is-rail-mode .unreader-selbar-ai-menu {
 	bottom: auto;
 }
 
@@ -9714,25 +9966,64 @@ body.theme-dark .unreader-floating-panel {
  scrollbar-width: thin;
 }
 
-/* 选区动作、译文结果、评论编辑与脚注预览同样属于浮窗，背景统一跟随浮动目录。
-   comment-open 的外层是透明定位盒，由评论卡片自己承接同一个背景面。 */
+body .unreader-root .unreader-bookmark-inline {
+	position: absolute;
+	z-index: 16;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	width: min(260px, calc(100% - 16px));
+	margin: 0;
+	padding: 4px 6px;
+	box-sizing: border-box;
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--ur-radius-lg, 12px);
+	box-shadow: var(--ur-panel-shadow);
+}
+
+/* 命令可以在功能轨隐藏时调用，此时把输入框放在阅读区内。 */
+.unreader-bookmark-inline:not(.is-growing-popover) {
+	top: 25%;
+	left: 50%;
+	transform: translateX(-50%);
+}
+
+body .unreader-root .unreader-bookmark-inline input[type="text"] {
+	flex: 1 1 0;
+	min-width: 0;
+	width: 100%;
+	background: transparent;
+	border-color: transparent;
+	outline: none;
+	box-shadow: none;
+}
+
+.unreader-bookmark-inline .clickable-icon {
+	flex: 0 0 auto;
+}
+
+.unreader-bookmark-inline .unreader-bookmark-confirm {
+	color: var(--text-accent);
+}
+
+/* 浮动翻译和脚注卡跟随浮动目录。 */
 body .unreader-root :is(
- .unreader-selection-toolbar:not(.is-comment-open),
- .unreader-highlight-popover:not(.is-comment-open),
  .unreader-translate-card,
- .unreader-selbar-comment,
  .unreader-footnote-card--popover,
  .unreader-footnote-bubble
 ),
 body .unreader-md-root :is(
- .unreader-selection-toolbar:not(.is-comment-open),
- .unreader-highlight-popover:not(.is-comment-open),
  .unreader-translate-card,
- .unreader-selbar-comment,
  .unreader-footnote-card--popover,
  .unreader-footnote-bubble
 ) {
  background-color: var(--background-secondary);
+}
+
+/* 轨内按钮共用侧栏外壳，胶囊底色仅用于轨外的工具条。 */
+body :is(.unreader-root, .unreader-md-root) :is(.unreader-selection-toolbar, .unreader-highlight-popover):not(.is-comment-open, .is-rail-mode) {
+ background-color: var(--ai-surface, var(--background-primary));
 }
 
 body .unreader-floating-panel:is(.unreader-nav-panel, .unreader-selbar-ai-menu) {
@@ -9800,3 +10091,419 @@ body .unreader-floating-panel :is(.unreader-nav-row, .unreader-selbar-ai-item):h
 .unreader-ai-panel select.unreader-ai-routing-session:hover { background-color:var(--background-modifier-hover); }
 .unreader-ai-panel :is(.unreader-ai-routing-switch,.unreader-ai-routing-session):focus-visible { outline:2px solid var(--interactive-accent); outline-offset:3px; }
 @media (prefers-reduced-motion:reduce) { .unreader-ai-panel input.unreader-ai-routing-switch, .unreader-ai-panel input.unreader-ai-routing-switch::before { transition:none; } }
+
+/* 正文批注图标 → 同族悬停预览（UNmemos / UNagent 共用的 referencePreview 骨架）。 */
+body .popover.hover-popover.unreader-annotation-preview {
+	display:flex;
+	flex-direction:column;
+	box-sizing:border-box;
+	width:min(480px, calc(100vw - 16px));
+	max-height:60vh;
+	padding:var(--size-4-3, 12px) var(--size-4-4, 16px);
+	background:var(--background-primary, #fff);
+	border:1px solid var(--background-modifier-border);
+	border-radius:var(--radius-m);
+	box-shadow:var(--shadow-s, 0 4px 12px rgb(0 0 0 / 25%));
+	overflow:hidden;
+	animation:unreader-annotation-preview-in .12s ease-out;
+}
+.unreader-annotation-preview > .markdown-embed,
+.unreader-annotation-preview .markdown-embed-content {
+	display:flex;
+	flex-direction:column;
+	min-height:0;
+	max-height:none;
+	overflow:visible;
+	padding:0;
+	margin:0;
+	border:0;
+	border-inline-start:0;
+	border-left:0;
+}
+.unreader-annotation-preview .markdown-embed-title {
+	flex:none;
+	margin:0 0 var(--size-4-2, 8px);
+	overflow:hidden;
+	color:var(--text-normal);
+	font-size:var(--font-ui-small);
+	font-weight:600;
+	line-height:1.35;
+	text-overflow:ellipsis;
+	white-space:nowrap;
+}
+.unreader-annotation-preview .unreader-annotation-preview-content {
+	display:flex;
+	flex:1;
+	flex-direction:column;
+	gap:var(--size-4-2, 8px);
+	min-height:0;
+	height:auto;
+	overflow:hidden;
+	padding:0;
+	background:transparent;
+}
+.unreader-annotation-preview .unreader-annotation-preview-quote {
+	flex:none;
+	display:-webkit-box;
+	overflow:hidden;
+	color:var(--text-muted);
+	font-size:var(--font-ui-smaller, 12px);
+	line-height:1.5;
+	-webkit-box-orient:vertical;
+	-webkit-line-clamp:4;
+}
+.unreader-annotation-preview .unreader-annotation-preview-body {
+	flex:1;
+	min-height:0;
+	max-height:calc(60vh - 88px);
+	overflow-y:auto;
+	overscroll-behavior:contain;
+	color:var(--text-normal);
+	font-size:var(--font-ui-small);
+	line-height:1.55;
+	text-align:start;
+	white-space:pre-wrap;
+	user-select:text;
+	-webkit-user-select:text;
+}
+@keyframes unreader-annotation-preview-in {
+	from { opacity:0; transform:translateY(-3px); }
+	to { opacity:1; transform:none; }
+}
+@media (prefers-reduced-motion:reduce) {
+	body .popover.hover-popover.unreader-annotation-preview { animation:none; }
+}
+
+/* 点击正文批注图标后，侧栏目标卡片短暂标出「就是这一条」。 */
+.unreader-anno-row.is-revealed {
+	background-color:color-mix(in srgb, var(--interactive-accent) 12%, var(--ur-surface, var(--background-secondary)));
+	box-shadow:0 0 0 2px var(--interactive-accent), var(--ur-card-shadow-hover, var(--shadow-s));
+}
+body.theme-dark .unreader-anno-row.is-revealed {
+	background-color:color-mix(in srgb, var(--interactive-accent) 20%, var(--background-primary));
+}
+
+/* PDF keeps the native viewer and adds the same reader controls above it. */
+.workspace-leaf-content[data-type="pdf"]:has(> .unreader-pdf-chrome:not([hidden])) {
+	/* 原生目录用 scrollIntoView 定位。保持外层裁切，防止它把整个阅读标签一起卷走。 */
+	overflow: clip;
+}
+
+.unreader-pdf-chrome.unreader-md-root {
+	position: absolute;
+	inset: 0;
+	z-index: 8;
+	pointer-events: none;
+}
+
+.unreader-pdf-chrome[hidden],
+.unreader-pdf-migration[hidden] {
+	display: none;
+}
+
+.unreader-pdf-chrome .unreader-progress {
+	top: var(--ur-pdf-progress-top, 0px);
+}
+
+.unreader-pdf-chrome .unreader-progress-fill {
+	width: 100%;
+	transform: scaleX(var(--p, 0));
+	transform-origin: left;
+	transition: none;
+}
+
+.unreader-pdf-chrome.unreader-md-root {
+	--ur-immersion-switch-left: min(
+		calc(var(--ur-progress-left, 0px) + env(safe-area-inset-left, 0px) + 9 * var(--ur-u)),
+		max(0px, calc(100% - 26 * var(--ur-u) - 8px))
+	);
+}
+
+/* 灯绳在 PDF 里贴在正文上方：热区必须覆盖整个按钮。父按钮是 `pointer-events:none`，
+   只有 `.unreader-immersion-switch-hit`（默认只占底部 18px）能接点击 —— 鼠标点在
+   图形上部会直接穿透到 PDF 页面上，表现为「按钮看得见、怎么点都不动」。 */
+.unreader-pdf-chrome .unreader-immersion-switch-hit {
+	top: 0;
+	height: auto;
+}
+
+/* 以正文左缘裁切整段滑动，避免悬停时瞬间露出位于原生目录上方的部分。
+   两条轨保持相邻挂载，复用 Markdown 的展开动效与目录条淡化规则。 */
+.unreader-pdf-rails {
+	position: absolute;
+	inset: 0;
+	left: min(var(--ur-progress-left, 0px), max(0px, calc(100% - var(--ur-float-rail-w))));
+	overflow: clip;
+	transition: left 0.3s ease-in-out;
+}
+
+/* PDF 两条轨定位在当前叶子内，避免分屏时覆盖相邻标签。 */
+body .unreader-pdf-chrome.unreader-md-root .unreader-actions {
+	position: absolute;
+	top: 50%;
+}
+
+.unreader-pdf-chrome .unreader-highlight-popover.is-visible,
+.unreader-pdf-chrome .unreader-pdf-migration {
+	pointer-events: auto;
+}
+
+/* 搜索浮层与阅读设置同属 chrome 层，必须自己接指针；位置避开 PDF 原生工具栏。 */
+.unreader-pdf-chrome .unreader-search {
+	top: calc(var(--ur-pdf-progress-top, 0px) + 10px);
+	pointer-events: auto;
+}
+
+.unreader-pdf-paint {
+	position: absolute;
+	inset: 0;
+	z-index: 5;
+	pointer-events: none;
+}
+
+.unreader-pdf-highlight {
+	position: absolute;
+	mix-blend-mode: multiply;
+}
+
+.unreader-pdf-migration {
+	position: absolute;
+	left: 50%;
+	top: calc(var(--ur-pdf-progress-top, 0px) + 0.5rem);
+	transform: translateX(-50%);
+	width: min(90%, 36rem);
+	padding: 0.75rem;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+	box-shadow: var(--shadow-s);
+	z-index: 40;
+}
+
+.unreader-pdf-migration-quote {
+	margin: 0.25rem 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.unreader-pdf-migration button {
+	margin-inline-end: 0.5rem;
+}
+
+/* ---------- PDF 框选截图标注 ---------- */
+
+/* 截图模式：正文只接受「画框」这一种指针行为。
+   `touch-action:none` 是触摸端真的挡住滚动的唯一手段（preventDefault 对合成滚动无效），
+   `user-select:none` + 关掉文字层指针事件则挡住 pdf.js 自己的划选。 */
+.unreader-pdf-shot-mode .pdfViewer .page {
+	touch-action: none;
+	user-select: none;
+	-webkit-user-select: none;
+	cursor: crosshair;
+}
+
+.unreader-pdf-shot-mode .textLayer {
+	pointer-events: none;
+}
+
+.unreader-pdf-shot-marquee,
+.unreader-pdf-shot {
+	position: absolute;
+	border-radius: 6px;
+	background: transparent;
+	pointer-events: none;
+}
+
+.unreader-pdf-shot-marquee {
+	z-index: 40;
+	border: 1.5px dashed var(--interactive-accent);
+}
+
+/* 已保存的截图沿用标注颜色描边，图片本体在标注面板里查看。 */
+.unreader-pdf-shot {
+	border: 2px dashed var(--interactive-accent);
+}
+
+/* 标注面板里的缩略图 */
+.unreader-anno-shot {
+	display: flex;
+	justify-content: flex-start;
+	margin: 2px 0 4px;
+}
+
+.unreader-anno-shot img {
+	max-width: 100%;
+	max-height: 168px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+	cursor: zoom-in;
+}
+
+/* 大图预览（body 级浮层：抽屉 overflow:hidden，挂列表里会被裁掉） */
+.unreader-shot-lightbox {
+	position: fixed;
+	inset: 0;
+	z-index: 200;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 4vmin;
+	background: rgba(0, 0, 0, 0.72);
+	cursor: zoom-out;
+}
+
+.unreader-shot-lightbox img {
+	max-width: 100%;
+	max-height: 100%;
+	border-radius: var(--radius-m);
+	background: #ffffff;
+	box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+
+/* PDF 全沉浸：官方两层顶部 chrome（view-header + pdf-toolbar）连同侧栏一起收走。
+   三者都是官方元素的自身显隐，只用类控制、摘类即还原 —— 不要在这里动它们的
+   内联样式，否则退出沉浸后官方再也拿不回自己的工具栏。
+   `.pdf-findbar` 是绝对定位在 `.pdf-container` 里的，收走 toolbar 不会顺手带走它。 */
+.workspace-leaf-content[data-type="pdf"].unreader-pdf-immersed {
+	/* 与阅读器 / Markdown 沉浸同一条官方布局变量：手机 `.view-content` 的
+	   `margin-top: var(--view-top-spacing)` 会把阅读区推离页首位置，留下一条
+	   被 header 背景占住的空白板。摘类退出时变量随选择器一起还原。 */
+	--view-top-spacing: 0px;
+}
+
+.unreader-pdf-immersed > .view-header,
+.unreader-pdf-immersed .pdf-toolbar,
+.unreader-pdf-immersed .pdf-findbar,
+.unreader-pdf-immersed .pdf-sidebar-container {
+	display: none;
+}
+
+.unreader-pdf-immersed .pdf-content-container.sidebarOpen .pdf-viewer-container {
+	inset-inline-start: 0;
+}
+
+/* ---------- PDF 显示（预设 / 缩放 / 贴边） ---------- */
+
+/* 面板必须自己接指针事件：整个 chrome 层是 `pointer-events:none`（否则会挡住正文滚动与划选）。 */
+.unreader-pdf-chrome .unreader-pdf-display-panel {
+	pointer-events: auto;
+	left: min(calc(var(--ur-progress-left, 0px) + var(--ur-float-rail-w) + 12px), max(8px, calc(100% - 348px)));
+}
+
+.unreader-pdf-display-panel select {
+	min-width: 0;
+	max-width: 100%;
+}
+
+.unreader-pdf-display-panel .unreader-pdf-seg {
+	display: flex;
+	flex: 1 1 auto;
+	gap: 4px;
+	min-width: 0;
+}
+
+.unreader-pdf-display-panel .unreader-pdf-seg button {
+	flex: 1 1 0;
+	min-width: 0;
+	padding: 4px 6px;
+	font-size: var(--font-ui-smaller);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.unreader-pdf-display-panel .unreader-pdf-zoom {
+	display: flex;
+	flex: 1 1 auto;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
+	min-width: 0;
+}
+
+.unreader-pdf-display-panel .unreader-pdf-zoom button {
+	width: 28px;
+	height: 24px;
+	padding: 0;
+	font-size: var(--font-ui-medium);
+	line-height: 1;
+}
+
+.unreader-pdf-display-panel .unreader-pdf-zoom-value {
+	flex: 0 0 auto;
+	min-width: 44px;
+	text-align: center;
+	font-variant-numeric: tabular-nums;
+	color: var(--text-muted);
+}
+
+.unreader-pdf-display-panel .unreader-pdf-display-footer {
+	display: flex;
+	justify-content: flex-end;
+	margin-top: 6px;
+}
+
+/* 页间距：覆盖 pdf.js 自带的 `10px` 与 Obsidian 的 `--page-margin`。
+   选择器要压过 `.pdfViewer.removePageBorders .page`（同分但在后）与
+   `.pdf-container .pdfViewer .page`（只写变量、不写 margin）。 */
+.unreader-pdf-display .pdfViewer .page {
+	margin-bottom: var(--ur-pdf-page-gap, 10px);
+}
+
+/* 划词外框只描边：外框负责可见性，内部不填充（owner 2026-12-03 定稿）。
+   下面几条把原生 ::selection / CodeMirror 选区底色在 UNreader 阅读宿主内收成
+   透明；作用域只落在插件自己加类的宿主，库内其他编辑器与视图保持原生蓝紫色。 */
+.unreader-md-view .markdown-reading-view ::selection,
+.unreader-md-view .markdown-preview-view ::selection,
+.unreader-md-view .cm-editor ::selection,
+.unreader-pdf-enhanced .textLayer ::selection,
+.unreader-pdf-enhanced .textLayer::selection {
+	background-color: transparent !important;
+	background-image: none !important;
+}
+
+.unreader-md-view .cm-editor .cm-selectionBackground,
+.unreader-md-view .cm-editor .cm-selectionLayer .cm-selectionBackground {
+	background: transparent !important;
+	background-color: transparent !important;
+	background-image: none !important;
+}
+
+.unreader-selection-outline-layer {
+	position: fixed;
+	inset: 0;
+	z-index: 17;
+	pointer-events: none;
+	overflow: hidden;
+}
+
+.unreader-selection-outline {
+	position: absolute;
+	box-sizing: border-box;
+	border: 1.5px dashed var(--ur-selection-accent, var(--interactive-accent, #4c6ef5));
+	border-radius: 6px;
+	background-color: transparent !important;
+	background-image: none !important;
+	pointer-events: none;
+}
+
+.unreader-comment-body {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	max-height: 55vh;
+	overflow: auto;
+}
+
+mark.unreader-commented-highlight {
+	position: relative;
+	--ur-comment-marker-right: auto;
+	/* 点击盒整体退到高亮上边线之外；14px 图标在 24px 盒里左右各余 5px，
+	   因此左锚点再内收 5px，图标右缘就能与高亮右缘重合。 */
+	--ur-comment-marker-shift: calc(-100% + 5px);
+}
+
+.unreader-marker-debug-line {
+	border-top: 1px solid rgba(255, 255, 255, 0.12);
+	padding: 3px 0;
+}

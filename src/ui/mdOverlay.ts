@@ -1,6 +1,7 @@
 import { dismissFloatingPanel } from "./floatingPanel";
 import { alignContentPopover } from "./growingPopover";
 import { setSelectionChromeHidden } from "./selectionChrome";
+import { MIN_RAIL_INSET } from "./railBounds";
 /** markdown 阅读视图叠加层 —— 插件不接管 .md 文件，只在 Obsidian **原生**
  *  markdown 阅读视图（`MarkdownView.getMode() === "preview"`）上叠加四件东西：
  *  顶边章节进度条、右缘章节浮动目录条（复用阅读器的 `SideNav`）、沉浸模式会话，
@@ -46,6 +47,8 @@ import { setSelectionChromeHidden } from "./selectionChrome";
 import { AI_ICON_NAME } from "./aiIcon";
 import { Component, MarkdownRenderer, MarkdownView, Notice, setIcon, TFile, type App, type HeadingCache, type Workspace, type WorkspaceLeaf } from "obsidian";
 import { SideNav } from "./sideNav";
+import { ReaderRailController } from "./readerRail";
+import { ReaderSearchPanel, searchExcerpt, type ReaderSearchEvent, type ReaderSearchSource } from "./readerSearch";
 import { SideHoverKeepAlive } from "./sideHoverKeepAlive";
 import type { AnnotationsPanel } from "./annotationsPanel";
 import { MdAppearancePanel, type MdAppearanceState } from "./mdAppearancePanel";
@@ -111,17 +114,18 @@ interface EditorViewLike {
  *
  *  两条规矩（2026-10-13 报障「markdown 笔记里浮动目录条没有层级显示，长度都一个样子」）：
  *
- *  ① **基准 = 该文件实际出现的最浅标题级别**，只取「基准」与「基准 + 1」两级 ——
- *     「只取两级、控制短横轨密度」这个既定产品口径不变，变的只是把它**锚到文件自己的
- *     结构上**。旧写法写死 `level <= 2`（没有 H1 才降级 `<= 3`）：对「只有 `##` 和 `###`」
- *     的笔记（Obsidian 里极常见 —— H1 就是文件名、正文从 `##` 起）只会选中 `##` 一级，
- *     于是所有短横落在同一个 `data-depth` 上、长度完全一样，层级彻底看不见。
+ *  ① **基准 = 该文件实际出现的最浅标题级别**，取「基准 ~ 基准 + 3」四级 ——
+ *     与电子书 `engineAdapter.getNavEntries` / CSS `data-depth=0..3` 的口径统一
+ *     （2026-12-08「层级显示不完全、统一阅读体验」）。
+ *     旧写法先写死 `level <= 2`（没有 H1 才降级 `<= 3`），后来改成「基准 + 1 两级」：
+ *     两者都会把更深的标题整层丢掉 —— 有 H1/H2/H3 的笔记里 H3 永远不进目录条，
+ *     md 看着比电子书「平一截」。基准仍锚在文件自己的结构上，不写死绝对级别。
  *  ② **深度 0 起算**（`level - base`）。阅读器侧 `engineAdapter.getNavEntries` 的 depth 就是
  *     0 起（最外层 = depth 0 = 最长那条），md 侧旧写法 `Math.max(1, level - min + 1)` 把最外层
  *     也算成「二级」，整条阶梯被压到 16 / 11 两档、最长那档 21u 永远用不上，看上去更「平」。 */
 function pickTocHeadings<T>(items: T[], levelOf: (x: T) => number): { picks: T[]; base: number } {
 	const base = items.length ? Math.min(...items.map(levelOf)) : 1;
-	return { picks: items.filter(x => levelOf(x) <= base + 1), base };
+	return { picks: items.filter(x => levelOf(x) <= base + 3), base };
 }
 
 /** 标题级别 → 短横层级（0 起，封顶 3 —— 与 `SideNav.renderEntries` 的 `Math.min(depth, 3)` 同口径）。 */
@@ -137,6 +141,8 @@ export class MdOverlaySession {
 	private progressEl: HTMLElement | null = null;
 	private progressFillEl: HTMLElement | null = null;
 	private sideNav: SideNav | null = null;
+	private readerRail: ReaderRailController | null = null;
+	private readerSearch: ReaderSearchPanel | null = null;
 	private railTocBtn: HTMLElement | null = null;
 	private railSideBtn: HTMLElement | null = null;
 	private railPinBtn: HTMLElement | null = null;
@@ -229,6 +235,8 @@ export class MdOverlaySession {
 	private lastKbInset = Number.NaN;
 	private lastSwitchTop = Number.NaN;
 	private lastSwitchAvoid = Number.NaN;
+	/** 右缘章节轨可用高度去重缓存（与电子书 readerView 同一套对称留白口径）。 */
+	private lastNavMaxHeight = Number.NaN;
 	/** 页首动效跟随器与 Obsidian 布局类观察器。 */
 	private nativeHeaderObserver: MutationObserver | null = null;
 	private nativeHeaderSignature = "";
@@ -300,6 +308,7 @@ export class MdOverlaySession {
 	 *  不做整轮设置重放与进度重算 —— 换文件的滚动复位由官方视图负责。 */
 	refreshToolbar(): void {
 		this.selection?.hide();
+		this.selection?.refreshHighlightComments();
 		this.syncToolbarButtons();
 	}
 
@@ -350,6 +359,7 @@ export class MdOverlaySession {
 		// actionsEl 里只放插件自己的阅读组件开关，正文排版（行距/字体/页宽）全部交给
 		// Obsidian 原生渲染器与主题，不在这里复制一套。
 		this.sideNav = new SideNav();
+		this.sideNav.setPinStorageKey("unreader-md-rail-pin");
 		// 与阅读器保持同一 DOM 顺序，复用「功能轨收边 → 目录短横淡化」的兄弟选择器。
 		this.host.appendChild(this.sideNav.actionsEl);
 		this.host.appendChild(this.sideNav.navEl);
@@ -398,6 +408,7 @@ export class MdOverlaySession {
 			aiTools: () => this.aiPanel?.selectionToolEntries() ?? [],
 			runAiTool: (id, text) => this.aiPanel?.runToolById(id, text),
 			holdScroll: () => this.holdScrollPosition(),
+			openAnnotation: anchor => this.openAnnotationPanel(anchor),
 		});
 		this.selection.attach();
 		// 划词控制器此刻才建好：把自定义按钮首帧同步进去（侧栏槽在 buildToolbarButtons
@@ -490,6 +501,7 @@ export class MdOverlaySession {
 	/** 外部 / 兜底通道（vault.process）改了当前文件，metadataCache.changed 到达：
 	 *  重建目录，并在标注页开着时按最新源码重算。 */
 	onFileExternallyChanged(): void {
+		this.selection?.refreshHighlightComments();
 		this.rebuildTocDebounced();
 		void this.refreshAnnotationList();
 	}
@@ -616,6 +628,9 @@ export class MdOverlaySession {
 		}
 		this.scrollHandler = null;
 		this.scrollEl = null;
+		this.readerSearch?.dispose();
+		this.readerSearch = null;
+		this.readerRail = null;
 		try {
 			this.sideNav?.closePanel();
 			// 摘掉触屏展开态挂在 document 上的 pointerdown 监听（SideNav 自管）。
@@ -734,35 +749,168 @@ export class MdOverlaySession {
 	// ---------- 工具栏 + 面板（与阅读器同一套组件、同一套接线） ----------
 
 	/** 工具栏 = 阅读器那一条**适配后**的结果：能用的都留下，用不了的才去掉。
-	 *  留下：目录 / 侧边栏 / 置顶 / 外观 / AI 助手 / 沉浸。
-	 *  去掉：搜索正文（那是书内引擎的搜索，Markdown 用官方 Ctrl+F）、添加书签与阅读进度
-	 *  （单篇笔记很短，记位置没有意义 —— 用户 2026-10-09 的原话）、
+	 *  留下：目录 / 正文与高亮搜索 / 侧边栏 / 置顶 / 外观 / AI 助手 / 沉浸 / 设置。
+	 *  去掉：添加书签与阅读进度（单篇笔记很短，记位置没有意义 —— 用户 2026-10-09 的原话）、
 	 *  保存为笔记 / 阅读原文（Feed 专属）、阅读设备（HTML 专属）。
 	 *  ⚠️ 目录条与进度条的**显隐**不在这里：那是「外观」面板里的开关，不是工具栏按钮。 */
 	private buildToolbarButtons(): void {
-		if (!this.sideNav) return;
-		this.railTocBtn = this.sideNav.addIconButton("list", "打开目录", () => this.sideNav?.togglePanel("actions"));
-		this.sideNav.setTocTrigger(this.railTocBtn);
-		this.railSideBtn = this.sideNav.addIconButton("panel-left", "显示内容列表", () => { void this.toggleSidePanel(); });
-		// 直达「本页高亮」：一键打开抽屉并落在标注页（再点且正停在标注页则收起）。
-		this.railHighlightsBtn = this.sideNav.addIconButton("highlighter", "显示本页高亮列表", () => { void this.toggleAnnotationsPanel(); });
-		this.sideNav.addSeparator();
-		this.railPinBtn = this.sideNav.addIconButton("pin", "置顶当前笔记", () => {
-			const path = this.currentPath();
-			if (path) this.plugin.toggleMarkdownNotePin(path);
+		if (!this.sideNav || !this.host) return;
+		this.readerSearch = new ReaderSearchPanel({
+			placeholder: "搜索当前笔记与高亮…",
+			sources: () => [this.mdAnnotationSearchSource(), this.mdBodySearchSource()],
+			onOpenChange: () => this.syncToolbarButtons(),
 		});
-		this.railAppearanceBtn = this.sideNav.addIconButton("sliders-horizontal", t("apOpen"), () => {
-			this.appearancePanel?.toggle();
+		this.host.appendChild(this.readerSearch.containerEl);
+		this.readerRail = new ReaderRailController(this.sideNav);
+		this.readerRail.mount({
+			toc: {
+				run: () => this.sideNav?.togglePanel("actions"),
+				state: () => ({
+					active: !!this.sideNav?.isPanelOpen(),
+					label: this.sideNav?.isPanelOpen() ? "关闭目录" : "打开目录",
+				}),
+			},
+			search: {
+				run: () => this.toggleSearch(),
+				state: () => ({
+					active: !!this.readerSearch?.isOpen(),
+					label: this.readerSearch?.isOpen() ? "关闭笔记与高亮搜索" : "搜索笔记与高亮",
+				}),
+			},
+			sidebar: {
+				run: () => { void this.toggleSidePanel(); },
+				state: () => ({ active: this.plugin.getNativeSidebarMode() !== null }),
+			},
+			annotations: {
+				run: () => { void this.toggleAnnotationsPanel(); },
+				state: () => ({
+					active: this.plugin.getNativeSidebarMode() === "annotations",
+					label: "显示当前笔记的高亮列表",
+				}),
+			},
+			notePin: {
+				run: () => {
+					const path = this.currentPath();
+					if (path) this.plugin.toggleMarkdownNotePin(path);
+				},
+				state: () => {
+					const path = this.currentPath();
+					const pinned = !!path && this.plugin.isMarkdownNotePinned(path);
+					return {
+						active: pinned,
+						icon: pinned ? "pin-off" : "pin",
+						label: pinned ? "取消置顶当前笔记" : "置顶当前笔记",
+						pressed: pinned,
+					};
+				},
+			},
+			appearance: {
+				run: () => this.appearancePanel?.toggle(),
+				state: () => ({
+					active: !!this.appearancePanel?.isOpen(),
+					label: this.appearancePanel?.isOpen() ? t("apClose") : t("apOpen"),
+				}),
+			},
+			ai: {
+				run: () => {
+					this.aiPanel?.toggle();
+					this.syncToolbarButtons();
+				},
+				state: () => ({
+					active: !!this.aiPanel?.isOpen(),
+					icon: AI_ICON_NAME,
+					label: this.aiPanel?.isOpen() ? "关闭 AI 助手" : "打开 AI 助手",
+				}),
+			},
+			immersion: {
+				run: () => {
+					if (this.plugin.settings.mdOverlayImmersive === false) return;
+					this.toggleImmersion();
+				},
+				state: () => ({
+					active: this.immersed && this.plugin.settings.mdOverlayImmersive !== false,
+					label: this.immersed ? "退出沉浸阅读" : "进入沉浸阅读",
+				}),
+			},
+			settings: {
+				run: () => this.plugin.openPluginSettings(),
+			},
 		});
-		this.railAIBtn = this.sideNav.addIconButton(AI_ICON_NAME, "打开 AI 助手", () => {
-			this.aiPanel?.toggle();
-			this.syncToolbarButtons();
-		});
-		this.railImmersionBtn = this.sideNav.addIconButton("maximize-2", "进入沉浸阅读", () => {
-			if (this.plugin.settings.mdOverlayImmersive === false) return;
-			this.toggleImmersion();
-		});
+		this.railTocBtn = this.readerRail.get("toc");
+		this.railSideBtn = this.readerRail.get("sidebar");
+		this.railHighlightsBtn = this.readerRail.get("annotations");
+		this.railPinBtn = this.readerRail.get("notePin");
+		this.railAppearanceBtn = this.readerRail.get("appearance");
+		this.railAIBtn = this.readerRail.get("ai");
+		this.railImmersionBtn = this.readerRail.get("immersion");
 		this.syncToolbarButtons();
+	}
+
+	private toggleSearch(open?: boolean): void {
+		this.readerSearch?.toggle(open);
+		this.syncToolbarButtons();
+	}
+
+	private mdAnnotationSearchSource(): ReaderSearchSource {
+		return {
+			id: "md-annotations",
+			search: async function* (this: MdOverlaySession, query: string, token: { aborted: boolean }): AsyncGenerator<ReaderSearchEvent> {
+				await this.mdAnnotations?.refresh();
+				const data = this.mdAnnotations?.data();
+				if (!data) return;
+				const q = query.trim().toLocaleLowerCase();
+				for (const item of data.highlights) {
+					if (token.aborted) return;
+					const haystack = `${item.text}\n${item.comment ?? ""}`;
+					const index = haystack.toLocaleLowerCase().indexOf(q);
+					if (index < 0) continue;
+					const excerpt = searchExcerpt(haystack, index, query.length);
+					yield {
+						type: "match",
+						match: {
+							source: "高亮",
+							label: "当前笔记",
+							...excerpt,
+							jump: () => {
+								this.mdAnnotations?.onJump(item.anchor, item.text);
+								void this.plugin.focusNativeSidebarContent(this.leaf);
+							},
+						},
+					};
+				}
+			}.bind(this),
+		};
+	}
+
+	private mdBodySearchSource(): ReaderSearchSource {
+		return {
+			id: "md-body",
+			search: async function* (this: MdOverlaySession, query: string, token: { aborted: boolean }): AsyncGenerator<ReaderSearchEvent> {
+				const file = this.view?.file;
+				if (!file) return;
+				let source = "";
+				try { source = await this.app.vault.cachedRead(file); } catch { return; }
+				const lower = source.toLocaleLowerCase();
+				const q = query.trim().toLocaleLowerCase();
+				let from = 0;
+				while (from < lower.length) {
+					if (token.aborted) return;
+					const index = lower.indexOf(q, from);
+					if (index < 0) break;
+					const excerpt = searchExcerpt(source, index, query.length);
+					yield {
+						type: "match",
+						match: {
+							source: "正文",
+							label: file.basename,
+							...excerpt,
+							jump: () => this.jumpToHighlight(index, excerpt.match),
+						},
+					};
+					from = index + Math.max(1, query.length);
+				}
+			}.bind(this),
+		};
 	}
 
 	/** 自定义命令按钮同步到侧栏槽与划词条槽（空配置时两槽不进 DOM）。 */
@@ -773,6 +921,7 @@ export class MdOverlaySession {
 		this.sideNav?.setCustomButtons(
 			buttons.filter(b => b.showInRail !== false).map(b => ({ id: b.id, commandId: b.commandId, label: b.label, icon: b.icon })),
 			onRun,
+			exists,
 		);
 		this.selection?.setCustomButtons(
 			buttons.filter(b => b.showInSelbar !== false).map(b => ({ id: b.id, commandId: b.commandId, label: b.label, icon: b.icon })),
@@ -1363,67 +1512,30 @@ export class MdOverlaySession {
 
 	/** 直达当前笔记的「高亮」页；重复点击不负责收起原生侧栏。 */
 	private async toggleAnnotationsPanel(): Promise<void> {
+		// 进标注页前先把文件缓存刷新到最新；搜索高亮与列表共用同一份 sourceSnapshot。
+		await this.refreshAnnotationList();
 		await this.plugin.openSidePanel("annotations", this.getNativeSidebarContext());
 		this.syncToolbarButtons();
+	}
+
+	private openAnnotationPanel(anchor: string): void {
+		const context = this.getNativeSidebarContext();
+		if (!context) return;
+		void this.plugin.openAnnotationInNativeSidebar(context.key, anchor);
 	}
 
 	syncNativeSidebarToolbarButtons(): void { this.syncToolbarButtons(); }
 
 	/** 图标与无障碍名跟随当前状态；不改变正文/主题样式。 */
 	private syncToolbarButtons(): void {
-		const s = this.plugin.settings;
-
-		const tocOpen = !!this.sideNav?.isPanelOpen();
-		this.railTocBtn?.toggleClass("is-active", tocOpen);
-		const tocLabel = tocOpen ? "关闭目录" : "打开目录";
-		this.railTocBtn?.setAttribute("aria-label", tocLabel);
-		this.railTocBtn?.setAttribute("title", tocLabel);
-
-		const nativeMode = typeof this.plugin.getNativeSidebarMode === "function" ? this.plugin.getNativeSidebarMode() : null;
-		const sideOpen = nativeMode !== null;
-		const sideOnAnnotations = nativeMode === "annotations";
-		const sideLabel = "显示内容列表";
-		this.paintToolbarIcon(this.railSideBtn, "panel-left", "侧栏");
-		this.railSideBtn?.toggleClass("is-active", sideOpen);
-		this.railSideBtn?.setAttribute("aria-label", sideLabel);
-		this.railSideBtn?.setAttribute("title", sideLabel);
-
-		const annoActive = sideOnAnnotations;
-		this.paintToolbarIcon(this.railHighlightsBtn, "highlighter", "高亮");
-		this.railHighlightsBtn?.toggleClass("is-active", annoActive);
-		const highlightsLabel = "显示当前笔记的高亮列表";
-		this.railHighlightsBtn?.setAttribute("aria-label", highlightsLabel);
-		this.railHighlightsBtn?.setAttribute("title", highlightsLabel);
-
-		const path = this.currentPath();
-		const pinned = !!path && this.plugin.isMarkdownNotePinned(path);
-		this.paintToolbarIcon(this.railPinBtn, pinned ? "pin-off" : "pin", "置顶");
-		this.railPinBtn?.toggleClass("is-active", pinned);
-		this.railPinBtn?.setAttribute("aria-label", pinned ? "取消置顶当前笔记" : "置顶当前笔记");
-		this.railPinBtn?.setAttribute("title", pinned ? "取消置顶当前笔记" : "置顶当前笔记");
-		this.railPinBtn?.setAttribute("aria-pressed", String(pinned));
-
-		const appearanceOpen = !!this.appearancePanel?.isOpen();
-		this.paintToolbarIcon(this.railAppearanceBtn, "sliders-horizontal", "外观");
-		this.railAppearanceBtn?.toggleClass("is-active", appearanceOpen);
-		const appearanceLabel = appearanceOpen ? t("apClose") : t("apOpen");
-		this.railAppearanceBtn?.setAttribute("aria-label", appearanceLabel);
-		this.railAppearanceBtn?.setAttribute("title", appearanceLabel);
-
-		const aiOpen = !!this.aiPanel?.isOpen();
-		this.paintToolbarIcon(this.railAIBtn, AI_ICON_NAME, "AI");
-		this.railAIBtn?.toggleClass("is-active", aiOpen);
-		this.railAIBtn?.setAttribute("aria-label", aiOpen ? "关闭 AI 助手" : "打开 AI 助手");
-		this.railAIBtn?.setAttribute("title", aiOpen ? "关闭 AI 助手" : "打开 AI 助手");
-
-		// 原生侧栏有自己的布局，不是按钮旁浮窗，不能把功能轨永久锁在展开态。
-		this.sideNav?.setActionsPanelOpen(!!this.sidePanel?.isOpen() || appearanceOpen || aiOpen);
-
-		const immersionOn = this.immersed && s.mdOverlayImmersive !== false;
-		this.paintToolbarIcon(this.railImmersionBtn, "maximize-2", "沉浸");
-		this.railImmersionBtn?.toggleClass("is-active", immersionOn);
-		this.railImmersionBtn?.setAttribute("aria-label", immersionOn ? "退出沉浸阅读" : "进入沉浸阅读");
-		this.railImmersionBtn?.setAttribute("title", immersionOn ? "退出沉浸阅读" : "进入沉浸阅读");
+		this.readerRail?.sync();
+		// 原生侧栏有自己的布局，不是按钮旁浮窗；只有阅读区内的浮层需要锁住功能轨。
+		this.sideNav?.setActionsPanelOpen(
+			!!this.sidePanel?.isOpen()
+			|| !!this.appearancePanel?.isOpen()
+			|| !!this.aiPanel?.isOpen()
+			|| !!this.readerSearch?.isOpen(),
+		);
 
 		// 工具栏/设置页改了设置后，打开着的过滤面板要跟上（值可能已变）。
 		this.appearancePanel?.refresh();
@@ -1840,6 +1952,7 @@ export class MdOverlaySession {
 		if (!this.host || typeof ResizeObserver === "undefined") return;
 		if (!this.ro) {
 			this.ro = new ResizeObserver(() => {
+				this.selection?.positionHighlightComments();
 			// 内容尺寸变化时滚动层可能换人（挂载那一拍 preview 未渲染，渲染完成后
 			// 可滚性出现），顺带重探；DOM 模式下目录若还空着，补一次重建（渲染完成
 			// 不派发 metadataCache 事件；sections / lines 模式的目录不依赖渲染，
@@ -2111,6 +2224,19 @@ export class MdOverlaySession {
 			this.lastSwitchAvoid = switchAvoid;
 			host.style.setProperty("--ur-immersion-switch-avoid", `${switchAvoid}px`);
 		}
+		// 右缘章节轨：与电子书统一「上下留白相等」口径（2026-12-08）。
+		// host 铺满 leaf（含页首），轨道 top:50% 即 host 正中；max-height 用
+		// max(顶部让位, 底部让位)×2 扣出对称留白 —— 两端都不压 chrome，
+		// 下边距不再比上边宽一截。页首显隐时 headerInset 变化，稳定后自动重算。
+		const hostHeight = container.getBoundingClientRect().height;
+		const railTopInset = Math.max(0, headerInset);
+		const railBottomInset = Math.max(0, bottomInset + kbInset);
+		const railEvenInset = Math.max(railTopInset, railBottomInset, MIN_RAIL_INSET);
+		const navMaxHeight = Math.max(0, Math.floor(hostHeight - 2 * railEvenInset));
+		if (navMaxHeight !== this.lastNavMaxHeight) {
+			this.lastNavMaxHeight = navMaxHeight;
+			host.style.setProperty("--ur-nav-max-height", `${navMaxHeight}px`);
+		}
 	}
 
 	private nativeHeaderLayoutSignature(doc: Document): string {
@@ -2288,6 +2414,7 @@ export class MdOverlaySession {
 			this.tapPanelOpen = this.anyPanelOpen();
 		};
 		this.tapClickHandler = (e: MouseEvent): void => {
+			if (this.selection?.openHighlightAt(e)) return;
 			if (!this.shouldToggleChrome(e)) return;
 			this.toggleChromeByTap();
 		};

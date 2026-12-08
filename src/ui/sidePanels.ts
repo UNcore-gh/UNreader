@@ -15,6 +15,7 @@ import { AnnotationsPanel, type AnnotationsPanelActions } from "./annotationsPan
 import { getBookshelfEntries, sortBookshelfEntries } from "../core/bookService";
 import { loadBookPreview } from "../core/bookPreview";
 import { createFeedThumbResolver, createNoteThumbResolver } from "../core/cardThumbSources";
+import { shotResourceUrl } from "../core/pdfShots";
 import { resolveNoteExcerpt } from "../core/noteExcerpt";
 import { revealFileInFolder } from "../core/fileReveal";
 import { openExternalLink } from "../core/externalLink";
@@ -227,7 +228,7 @@ export interface SidePanelAnnotationContext {
 
 export interface NativeSidebarContext {
 	key: string
-	kind: "book" | "feed" | "markdown"
+	kind: "book" | "feed" | "markdown" | "pdf"
 	title: string
 	pickerMode: Exclude<SidePanelMode, "annotations">
 	bookPath?: string
@@ -386,6 +387,9 @@ export function createSidePanel(host: SidePanelsHost): AnnotationsPanel {
 		// 两类卡片的缩略图取数：书/RSS/笔记**同一套实现**，两条装配路径都从
 		// `core/cardThumbSources` 取（阅读器内联那份见 readerView.ts），避免行为分裂。
 		resolveNoteThumb: createNoteThumbResolver(app),
+		// 截图标注是库内 PNG（`Data/Resources/Shots/`），面板只拿路径，URL 由这里翻译 ——
+		// 移动端与桌面端共用 `vault.getResourcePath`，不必各自判断适配器。
+		resolveShot: path => shotResourceUrl(app, path),
 
 		// —— 订阅页 ——
 		getFeeds: () => plugin.feedStore.listFeeds(),

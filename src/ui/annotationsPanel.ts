@@ -1,4 +1,4 @@
-import { Menu, setIcon } from "obsidian";
+import { Menu, Platform, setIcon } from "obsidian";
 import { notifyPopoverGeometryChanged } from "./growingPopover";
 
 /** 侧边栏设定高度时的两条行内样式（提常量以过 no-static-styles-assignment）。 */
@@ -116,6 +116,9 @@ export interface AnnotationsPanelActions {
 	resolveFeedThumb?: (feedId: string, entryId: string) => Promise<string | null>
 	/** 笔记卡缩略图供给：返回库内图片的资源 URL（`app://…`）。不给 = 笔记卡不做缩略图。 */
 	resolveNoteThumb?: (path: string) => Promise<string | null>
+	/** 框选截图标注的图片供给：库内路径 → 资源 URL。不给 = 截图行退化成「文件缺失」提示
+	 *  （只发生在没有 vault 能力的宿主上；PDF 阅读器与原生侧栏都接）。 */
+	resolveShot?: (path: string) => string | null
 	onModeChange?: (mode: "annotations" | "bookshelf" | "feeds" | "notes") => void
 	getFeeds?: () => FeedSubscription[]
 	getFeedEntries?: () => FeedEntry[]
@@ -429,6 +432,7 @@ export class AnnotationsPanel {
 	private revealCleanup: (() => void) | null = null;
 	/** 展开按钮「实测重定」的合并帧句柄（见 scheduleSettleExpand） */
 	private settleRaf: number | null = null;
+	private revealSequence = 0;
 
 	/**
 	 * 让正在编辑的块一直停在**可用区**内（可用区底边 = 键盘顶 / 键盘上方原生栏顶 / 面板底的最小值）。
@@ -900,6 +904,42 @@ export class AnnotationsPanel {
 	openAnnotationsPage(): void {
 		if (!this.modes.includes("annotations")) return;
 		if (this.mode !== "annotations") this.setMode("annotations");
+	}
+
+	/** 从正文批注图标进入：切到当前内容的高亮页，滚到目标卡片并短暂标出，再定位正文。 */
+	revealHighlight(anchor: string): void {
+		if (!this.modes.includes("annotations")) return;
+		const sequence = ++this.revealSequence;
+		if (this.mode !== "annotations") this.setMode("annotations");
+		if (!this.isOpen()) this.show();
+		const contextKey = this.actions.getAnnotationContextKey?.() ?? null;
+		const item = this.annotationData.highlights.find(highlight => highlight.anchor === anchor);
+		const attempt = (tries = 0): void => {
+			if (sequence !== this.revealSequence || !this.isOpen()) return;
+			const row = [...this.listEl.querySelectorAll<HTMLElement>(".unreader-anno-row--highlight")]
+				.find(candidate => candidate.dataset.annotationAnchor === anchor);
+			if (!row) {
+				if (tries < 30) window.requestAnimationFrame(() => attempt(tries + 1));
+				return;
+			}
+			for (const previous of this.listEl.querySelectorAll<HTMLElement>(".unreader-anno-row.is-revealed")) {
+				previous.classList.remove("is-revealed");
+				previous.removeAttribute("aria-current");
+			}
+			row.classList.add("is-revealed");
+			row.setAttribute("aria-current", "true");
+			row.tabIndex = -1;
+			this.keepEditorVisible(this.listEl, row);
+			row.focus({ preventScroll: true });
+			window.setTimeout(() => {
+				row.classList.remove("is-revealed");
+				if (row.getAttribute("aria-current") === "true") row.removeAttribute("aria-current");
+			}, 1200);
+			// 手机上定位正文会收起原生侧栏；轻触图标的产品语义是「进入这条标注」，
+			// 所以只让侧栏卡片获得焦点，桌面宽屏才顺带把正文滚到对应位置。
+			if (!Platform.isMobile && item) this.actions.onJump(anchor, item.text, contextKey);
+		};
+		window.requestAnimationFrame(() => attempt());
 	}
 
 	/** 回选内容页（书架 / 订阅 / 笔记）。pickerMode 有且本实例有该页就落它，否则落
@@ -1675,9 +1715,47 @@ export class AnnotationsPanel {
 		this.renderAnnotations();
 	}
 
+	/** 截图标注的缩略图（PDF 框选出来的图）。点图看大图，**不触发整行跳转** ——
+	 *  行单击是「跳到原文位置」，而点图的人想看的是图里的细节。 */
+	private appendShotThumb(texts: HTMLElement, item: StoredHighlight): void {
+		const url = this.actions.resolveShot?.(item.image ?? "") ?? null;
+		if (!url) {
+			texts.createDiv({ cls: "unreader-anno-stale", text: "截图文件已不在库中" });
+			return;
+		}
+		const wrap = texts.createDiv({ cls: "unreader-anno-shot" });
+		const img = wrap.createEl("img", { attr: { src: url, alt: item.text || "PDF 截图", decoding: "async" } });
+		img.addEventListener("click", event => {
+			event.preventDefault();
+			event.stopPropagation();
+			this.openShotPreview(url);
+		});
+	}
+
+	/** 大图预览：挂在 body 上的浮层（抽屉是 `overflow:hidden`，挂在列表里会被裁掉），
+	 *  点任意处或 Esc 关闭。 */
+	private openShotPreview(url: string): void {
+		const doc = this.containerEl.ownerDocument;
+		const el = doc.body.createDiv({ cls: "unreader-shot-lightbox" });
+		el.createEl("img", { attr: { src: url, alt: "截图" } });
+		const close = (): void => {
+			doc.removeEventListener("keydown", onKey, true);
+			el.remove();
+		};
+		const onKey = (event: KeyboardEvent): void => {
+			if (event.key !== "Escape") return;
+			event.preventDefault();
+			event.stopPropagation();
+			close();
+		};
+		el.addEventListener("click", close);
+		doc.addEventListener("keydown", onKey, true);
+	}
+
 	private highlightRow(h: StoredHighlight, contextKey: string | null): HTMLElement {
 		const li = this.listEl.createEl("li", { cls: "unreader-anno-row unreader-anno-row--highlight" });
 		li.dataset.scrollKey = `highlight:${contextKey ?? ""}:${h.id}`;
+		li.dataset.annotationAnchor = h.anchor;
 		li.toggleClass("is-stale", h.stale === true);
 		// 单击：浮动简介（AnnotationHover 预览），Cmd/Ctrl+单击：直接跳转，双击：全选文字
 		let clickTimer: number | null = null;
@@ -1722,6 +1800,7 @@ export class AnnotationsPanel {
 
 		const texts = li.createDiv({ cls: "unreader-anno-texts" });
 		if (h.stale) texts.createDiv({ cls: "unreader-anno-stale", text: "原文已更新，未能自动定位" });
+		if (h.image) this.appendShotThumb(texts, h);
 		const excerptEl = texts.createDiv({ cls: "unreader-anno-excerpt" });
 		excerptEl.setText(h.text);
 		let commentEl: HTMLElement | null = null;

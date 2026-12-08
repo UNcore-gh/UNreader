@@ -654,6 +654,8 @@ interface HlSpan {
 export interface MdHighlightSpan extends HlSpan {
 	/** 去标记后的投影正文（渲染口径，与屏幕上看到的一致）。 */
 	plain: string
+	comment?: string
+	annotationEnd: number
 }
 
 /**
@@ -669,8 +671,23 @@ export function collectHighlights(src: string): MdHighlightSpan[] {
 			if (off == null) continue
 			if (off >= sp.contentStart && off < sp.contentEnd) plain += dem.plain[i] ?? ""
 		}
-		return { ...sp, plain: plain.trim() }
+		return { ...sp, plain: plain.trim(), ...readMdHighlightComment(src, sp.closeEnd) }
 	})
+}
+
+/** 紧贴高亮末尾的行内 HTML 注释，阅读视图隐藏，随原笔记同步。 */
+function readMdHighlightComment(source: string, closeEnd: number): { comment?: string; annotationEnd: number } {
+	const match = /^<!--unreader:comment:([^<>\s]*)-->/.exec(source.slice(closeEnd));
+	if (match?.[1]) {
+		try {
+			return { comment: decodeURIComponent(match[1]), annotationEnd: closeEnd + match[0].length };
+		} catch { /* 损坏的标记留在原处。 */ }
+	}
+	return { annotationEnd: closeEnd };
+}
+
+export function encodeMdHighlightComment(comment: string): string {
+	return comment ? `<!--unreader:comment:${encodeURIComponent(comment).replaceAll("-", "%2D")}-->` : "";
 }
 
 /** 扫描出源码里所有合法的 `==...==` 配对（按出现顺序两两配对，跳过代码区）。 */
@@ -808,7 +825,7 @@ export function planHighlight(
 		if (!body.trim()) return null;
 		// 同色 → 取消；旧版（写不出 emoji）点黄同样等价于"同色"
 		const sameColor = hit.color === colorName || (!emojiEnabled && hit.color === "yellow");
-		if (sameColor) return { from: hit.spanStart, to: hit.spanEnd, replacement: body };
+		if (sameColor) return { from: hit.spanStart, to: readMdHighlightComment(src, hit.spanEnd).annotationEnd, replacement: body };
 		return { from: hit.spanStart, to: hit.spanEnd, replacement: `==${emoji}${body}==` };
 	}
 

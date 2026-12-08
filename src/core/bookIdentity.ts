@@ -224,6 +224,17 @@ export class BookIdentityStore {
 		return this.recordForAlias(path);
 	}
 
+	getById(id: string): BookIdentityRecord | null {
+		return this.books.get(id) ?? null;
+	}
+
+	updateFingerprint(record: BookIdentityRecord, fingerprint: string): void {
+		if (this.books.get(record.id) !== record || record.fingerprint === fingerprint) return;
+		record.fingerprint = fingerprint;
+		record.updatedAt = Date.now();
+		this.scheduleWrite();
+	}
+
 	getNotePath(path: string): string | null {
 		const record = this.recordForAlias(path);
 		return record ? this.runtimeNotePath(record) : null;
@@ -239,7 +250,12 @@ export class BookIdentityStore {
 		);
 	}
 
-	async resolve(file: TFile, buffer?: ArrayBuffer): Promise<ResolvedBookIdentity> {
+		hasRecoverableFingerprint(fingerprint: string): boolean {
+		return [...this.books.values()].some(record => record.fingerprint === fingerprint
+			&& record.aliases.every(alias => !this.aliasExists(alias)));
+	}
+
+	async resolve(file: TFile, buffer?: ArrayBuffer, verifiedFingerprint?: string, allowRecovery = true): Promise<ResolvedBookIdentity> {
 		await this.init();
 		const exact = this.recordForAlias(file.path);
 		if (exact) {
@@ -253,15 +269,13 @@ export class BookIdentityStore {
 			return { record: exact, recovered: false, recoveredFrom: null, ambiguousRecovery: false };
 		}
 
-		const digest = buffer
-			? await fingerprintBytes(buffer, file.stat.size)
-			: null;
-		const candidates = [...this.books.values()].filter(record =>
+		const digest = verifiedFingerprint ?? (buffer ? await fingerprintBytes(buffer, file.stat.size) : null);
+		const candidates = allowRecovery ? [...this.books.values()].filter(record =>
 			digest != null
 			&& record.fingerprint === digest
 			&& record.size === file.stat.size
 			&& record.aliases.every(alias => !this.aliasExists(alias)),
-		);
+		) : [];
 		if (candidates.length === 1) {
 			const record = candidates[0]!;
 			const recoveredFrom = record.aliases[0] ?? null;
@@ -276,6 +290,9 @@ export class BookIdentityStore {
 
 		const id = uniqueId();
 		const notePath = await this.chooseNotePath(file, id, null);
+		// 读笔记期间，另一条打开路径可能已为同一文件登记了身份。
+		const raced = this.recordForAlias(file.path);
+		if (raced) return { record: raced, recovered: false, recoveredFrom: null, ambiguousRecovery: false };
 		const noteRelativePath = noteRelativePathOf(notePath);
 		const record: BookIdentityRecord = {
 			id,
@@ -354,11 +371,12 @@ export class BookIdentityStore {
 	}
 
 	/** 文件/文件夹删除时只摘路径别名；身份记录留在索引里，文件恢复后仍可按指纹认回。 */
-	detach(path: string): void {
+	detach(path: string, preservePdfAliases = false): void {
 		const from = normalizePath(path);
 		let changed = false;
 		for (const record of this.books.values()) {
-			const next = record.aliases.filter(alias => alias !== from && !alias.startsWith(`${from}/`));
+			const next = record.aliases.filter(alias => (preservePdfAliases && /\.pdf$/i.test(alias))
+				|| (alias !== from && !alias.startsWith(`${from}/`)));
 			if (next.length === record.aliases.length) continue;
 			for (const alias of record.aliases) if (this.byAlias.get(alias) === record.id) this.byAlias.delete(alias);
 			record.aliases = next;

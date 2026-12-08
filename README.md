@@ -17,10 +17,10 @@ Part of the UN series: [UNmemos](https://github.com/UNcore-gh/UNmemos) 记 · **
 ## Start reading
 
 1. In Obsidian, open **Settings → Community plugins → Browse**, search for **UNreader**, then install and enable it.
-2. Add an EPUB, MOBI, AZW3, or TXT file to your vault.
+2. Add an EPUB, MOBI, AZW3, TXT, or PDF file to your vault.
 3. Open the Command Palette (`Cmd/Ctrl + P`) and choose **UNreader: Vault: choose and open a book** (or **UNreader: 全库：选择并打开书籍** in Chinese). You can also open a supported book from Obsidian's file list.
 
-The bookshelf and book picker list EPUB, MOBI, AZW3, and TXT files. Local HTML/HTM files can be opened from the file list, but do not appear on the bookshelf. PDF is not supported; Obsidian opens PDFs with its own viewer.
+The bookshelf and book picker list EPUB, MOBI, AZW3, TXT, and PDF files. Obsidian’s built-in PDF viewer opens PDFs. UNreader adds page resume, text highlights, annotations, and reader controls. Local HTML/HTM files open from the file list.
 
 ## What you can do
 

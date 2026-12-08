@@ -1,6 +1,7 @@
 import { TFile, Vault, normalizePath } from "obsidian";
 import { NOTES_FOLDER } from "./paths";
 import { stableHash } from "./feedUtils";
+import { isPdfAnchorToken, pdfAnchorPage, pdfReference } from "./pdfAnchors";
 
 export interface StoredHighlight {
 	id: number
@@ -9,6 +10,9 @@ export interface StoredHighlight {
 	anchor: string
 	text: string
 	comment?: string
+	/** 框选截图标注的图片（库内相对路径，PNG）。有它时 `text` 只是人类可读的标题，
+	 *  正文由图片承担；旁车笔记里写成一行 `![…](<path>)` 图片嵌入。 */
+	image?: string
 	/** Feed 文章正文版本；正文更新后可用于提示标注重定位风险。 */
 	contentHash?: string
 	/** 正文更新且无法按原文重新定位时，仅作为本次会话的提示，不写入旁车笔记。 */
@@ -90,6 +94,9 @@ export function annotationFileForFeed(feedId: string, entryId: string, _title = 
 const HL_LINE = /^- (\d+) \| (\w+) \| ([^|\n]+) \| (.*)$/;
 const BM_LINE = /^- (\d+) \| ([^|\n]+) \| (.*)$/;
 const COMMENT_LINE = /^\s+- (.*)$/;
+/** 截图标注的图片行：`  ![说明](<path>)` / `  ![说明](path)`。
+ *  和评论行同为**缩进续行**，靠「不以 `- ` 开头」与评论区分（`![` 直接开头）。 */
+const IMAGE_LINE = /^\s+!\[[^\]]*\]\(\s*<([^>]+)>?\s*\)\s*$|^\s+!\[[^\]]*\]\(\s*([^)\s]+)\s*\)\s*$/;
 const BLOCK_REF = /(\s+\^hl\d+|\s+\^bm\d+)?\s*$/;
 
 function stripBlockRef(raw: string): string {
@@ -146,8 +153,15 @@ export function parseAnnotations(raw: string): AnnotationFileData {
 		const isContinuation = /^[ \t]/.test(line);
 		if (isContinuation || !trimmed.startsWith("- ")) {
 			if (section === "hl" && lastHighlight) {
-				const cm = COMMENT_LINE.exec(line);
-				if (cm && cm[1]) lastHighlight.comment = decodeComment(cm[1]);
+				const im = IMAGE_LINE.exec(line);
+				const cm = im ? null : COMMENT_LINE.exec(line);
+				if (im) {
+					const image = (im[1] ?? im[2] ?? "").trim();
+					if (image) lastHighlight.image = image;
+				} else if (cm && cm[1]) {
+					const comment = decodeComment(cm[1]);
+					lastHighlight.comment = isPdfAnchorToken(lastHighlight.anchor) ? decodePdfQuote(comment) : comment;
+				}
 			}
 			continue;
 		}
@@ -161,7 +175,7 @@ export function parseAnnotations(raw: string): AnnotationFileData {
 					id: Number(m[1]),
 					color: m[2]!,
 					anchor: m[3]!.trim(),
-					text: stripBlockRef(rawText),
+					text: isPdfAnchorToken(m[3]!.trim()) ? decodePdfQuote(stripBlockRef(rawText)) : stripBlockRef(rawText),
 					contentHash: hashMatch?.[1],
 				};
 				result.highlights.push(lastHighlight);
@@ -183,12 +197,33 @@ export function parseAnnotations(raw: string): AnnotationFileData {
 	return result;
 }
 
-function managedBody(data: AnnotationFileData): string {
+const PDF_QUOTE: Record<string, string> = {
+	"&": "&amp;", "<": "&lt;", ">": "&gt;", "[": "&#91;", "]": "&#93;", "|": "&#124;",
+};
+
+function encodePdfQuote(text: string): string {
+	return text.replace(/[&<>[\]|]/g, char => PDF_QUOTE[char]!);
+}
+
+function decodePdfQuote(text: string): string {
+	return text.replace(/&(?:amp|lt|gt|#91|#93|#124);/g, entity =>
+		Object.keys(PDF_QUOTE).find(char => PDF_QUOTE[char] === entity) ?? entity);
+}
+
+function managedBody(data: AnnotationFileData, bookId?: string): string {
 	const lines: string[] = [MANAGED_START];
 	lines.push(HEAD_HL, "");
 	for (const h of data.highlights) {
-		lines.push(`- ${h.id} | ${h.color} | ${h.anchor} | ${h.text} ^hl${h.id}${h.contentHash ? ` | ${h.contentHash}` : ""}`);
-		if (h.comment) lines.push(`  - ${encodeComment(h.comment)}`);
+		const pdf = isPdfAnchorToken(h.anchor);
+		const text = pdf ? encodePdfQuote(h.text) : h.text;
+		lines.push(`- ${h.id} | ${h.color} | ${h.anchor} | ${text} ^hl${h.id}${h.contentHash ? ` | ${h.contentHash}` : ""}`);
+		// 图片行要在评论行之前：论坛/表格两种写法都不会被 `COMMENT_LINE` 误判（那要求 `- `），
+		// 但人读笔记时先图后注解更自然。
+		if (h.image) lines.push(`  ![PDF 截图](<${h.image}>)`);
+		if (h.comment) lines.push(`  - ${encodeComment(pdf ? encodePdfQuote(h.comment) : h.comment)}`);
+		const page = bookId && pdf ? pdfAnchorPage(h.anchor) : null;
+		const reference = page ? pdfReference(bookId!, h.id) : null;
+		if (reference) lines.push(`  [PDF · ${page} ↗](${reference})`);
 	}
 	lines.push("", HEAD_BM, "");
 	for (const b of data.bookmarks) {
@@ -259,6 +294,7 @@ function splitNote(raw: string): NoteParts {
 			continue;
 		}
 		if (lastWasHighlight && COMMENT_LINE.test(line) && /^[ \t]/.test(line)) continue;
+		if (lastWasHighlight && IMAGE_LINE.test(line)) continue;
 		if (!trimmed) continue;
 		preserved.push(line);
 	}
@@ -315,7 +351,7 @@ function renderNote(raw: string, data: AnnotationFileData, bookLink: string, boo
 	const chunks = [
 		frontmatterWithIdentity(parts.frontmatter, bookLink, bookId).join("\n"),
 		parts.before,
-		managedBody(data),
+		managedBody(data, bookId ?? annotationBookIdFromRaw(raw) ?? undefined),
 		parts.after,
 	].filter(chunk => chunk.trim().length > 0);
 	return `${chunks.join("\n\n")}\n`;

@@ -1,4 +1,34 @@
 {
+	"1.0.13": {
+		"title": {
+			"zh": "PDF 阅读增强、统一搜索与批注体验",
+			"en": "PDF enhancements, unified search, and annotations"
+		},
+		"summary": {
+			"zh": "UNreader 现在会为 Obsidian 自带的 PDF 查看器补上续读、目录、标注、搜索和框选截图；电子书、订阅、笔记与 PDF 共用搜索，批注在各阅读内容中统一显示数字角标，并集中到原生标注侧栏。划词工具条、阅读功能轨和手机侧栏手势也一起做了配套修复。",
+			"en": "UNreader now adds resume, outlines, annotations, search, and region screenshots to Obsidian's built-in PDF viewer. Books, feeds, notes, and PDFs share one search flow, comments use consistent numbered badges across readers, and annotations stay in the native annotation sidebar. Selection controls, the reader rail, and mobile sidebar gestures are updated alongside them."
+		},
+		"items": {
+			"zh": [
+				"PDF 以增强层接入 Obsidian 原生查看器：PDF 出现在书架和打开书籍列表中，可续读、使用目录与章节进度、全沉浸、显示缩放面板和页位置书签。",
+				"PDF 支持文字高亮、批注、正文与标注搜索、侧栏定位和框选截图；截图会作为标注图片保存在库内，可批注、回看和删除，旧版 PDF 标注也能在新版本里确认并迁移。",
+				"电子书、订阅文章、Markdown 笔记和 PDF 共用同一套搜索入口，可搜索正文、高亮、批注和书签，并用上一处 / 下一处或键盘直接跳转。",
+				"批注数字角标统一到电子书、订阅、Markdown 和 PDF：强调色圆底、白字序号与 UNagent 的批注样式一致；点图标可打开批注预览并进入原生标注侧栏，评论编辑面板在桌面贴选区、手机上使用底部全宽面板。",
+				"划词与高亮编辑工具条统一放进左侧阅读功能轨，正文选区改为透明内部加虚线外框；iPad 拖选文字时工具条不再被拖拽隐藏规则误伤，点已有高亮也能正常编辑。",
+				"阅读功能轨统一了按钮顺序、图标和设置入口；添加书签改为原地输入；手机在书页或文章正文内横滑即可打开原生侧栏，退出沉浸与工具轨收边也同步修正。",
+				"UNagent 可以把尚未落盘的草稿批注叠加到电子书正文，显示同款数字角标并在点击时回传；草稿不会写入 UNreader 自己的高亮或批注数据。"
+			],
+			"en": [
+				"PDFs now open from the shelf and Open book list through an enhancement layer over Obsidian's built-in viewer, with resume, outline and chapter progress, full immersion, a display and zoom panel, and page bookmarks.",
+				"PDFs support text highlights, comments, body and annotation search, sidebar navigation, and region screenshots. Screenshots stay in the vault as annotation images and can be commented on, revisited, or deleted; older PDF annotations can be confirmed and migrated in the new reader.",
+				"Books, feed articles, Markdown notes, and PDFs share one search entry for body text, highlights, comments, and bookmarks, with previous / next controls and keyboard navigation.",
+				"Comment badges now match across books, feeds, Markdown, and PDFs: an accent-coloured circle with a white sequence number, consistent with UNagent. Clicking a badge opens its preview and the native annotation sidebar; the comment editor anchors to the selection on desktop and becomes a full-width bottom panel on phones.",
+				"Selection and highlight-editing controls now live in the left reader rail, while selected text uses a transparent interior with a dashed outline. Dragging a selection on iPad no longer hides the toolbar, and existing highlights remain editable.",
+				"The reader rail now uses one action order, icon set, and settings entry. Bookmarks are entered inline, and swiping inside a book or article on mobile opens Obsidian's native sidebar; leaving immersion and collapsing the rail are also corrected.",
+				"UNagent can overlay draft comments on book text with the same numbered badges and receive clicks back from UNreader. Drafts never enter UNreader's saved highlights or annotations."
+			]
+		}
+	},
 	"1.0.12": {
 		"title": {
 			"zh": "脚注原生预览与底栏恢复",

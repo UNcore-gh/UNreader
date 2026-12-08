@@ -261,7 +261,8 @@ export class UNreaderSettingTab extends PluginSettingTab {
 							void this.plugin.persistData();
 							// 关的那一刻必须说清「要重载才完全生效」——否则用户会以为
 							// 双击行为立刻变了（扩展名注册只发生在 onload）。
-							if (!value) new Notice(tf("fmtOffReload", { name: t(fmt.nameKey) }));
+							if (fmt.id === "pdf") this.plugin.pdfReading?.settingsChanged();
+							else if (!value) new Notice(tf("fmtOffReload", { name: t(fmt.nameKey) }));
 						}),
 					);
 				},

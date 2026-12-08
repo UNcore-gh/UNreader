@@ -31,6 +31,15 @@ export interface Placement {
 	origin: string
 }
 
+export interface AnchoredCapsuleOptions {
+	/** 手机档：优先贴选区左右并垂直居中；两边都放不下时落到远离选区的角落。 */
+	phone?: boolean
+	/** 手机档底部已经占用的原生栏高度（bounds 通常已扣掉它，这里只影响角落落点）。 */
+	navInset?: number
+	/** 系统长按菜单的大致高度：手机角落落点优先与它保持这段距离。 */
+	menuClearance?: number
+}
+
 function clamp(v: number, min: number, max: number): number {
 	if (max < min) return min
 	return Math.max(min, Math.min(v, max))
@@ -296,5 +305,122 @@ export function placeFloating(
 		left: clamp(bw / 2 - tw / 2, margin, Math.max(margin, bw - tw - margin)),
 		top: clamp(bh / 2 - th / 2, margin, Math.max(margin, bh - th - margin)),
 		origin: "center center",
+	}
+}
+
+/**
+ * 划词胶囊工具条的锚定定位（与 UNagent `AnnotationAction.position` 同一套口径）。
+ *
+ * `anchor` 与 `bounds` 必须处于同一个坐标系；当前调用方统一使用宿主本地坐标。
+ * - 桌面/平板：右侧 → 左侧；纵向优先选区上方，放不下再试下方，最后夹回可用区；
+ * - 手机：左右间距 12px、垂直居中；两边都放不下时停到右下/右上角，并给系统
+ *   长按菜单预留 `menuClearance`。
+ */
+export function placeAnchoredCapsule(
+	anchor: DOMRect | null,
+	size: Size,
+	bounds: Bounds,
+	opts: AnchoredCapsuleOptions = {},
+): Placement {
+	const margin = 8
+	const phoneGap = 12
+	const desktopGap = 8
+	const menuClearance = opts.menuClearance ?? 64
+	const originX = bounds.left ?? 0
+	const originY = bounds.top ?? 0
+	const bw = Math.max(0, bounds.width)
+	const bh = Math.max(0, bounds.height)
+	const tw = Math.max(0, size.width)
+	const th = Math.max(0, size.height)
+	if (!anchor || !isValidAnchor(anchor, bounds) || tw === 0 || th === 0 || bw === 0 || bh === 0) {
+		return placeFloating(anchor, size, bounds, { margin, gap: desktopGap, vertical: "bottom" })
+	}
+
+	const ax = anchor.left - originX
+	const ay = anchor.top - originY
+	const ar = anchor.right - originX
+	const ab = anchor.bottom - originY
+	const edgeX = Math.min(margin, Math.max(0, (bw - tw) / 2))
+	const edgeY = Math.min(margin, Math.max(0, (bh - th) / 2))
+	const minLeft = originX + edgeX
+	const maxLeft = originX + bw - edgeX - tw
+	const minTop = originY + edgeY
+	const maxTop = originY + bh - edgeY - th
+	const gap = opts.phone ? phoneGap : desktopGap
+	const rightSide = ar + gap
+	const leftSide = ax - gap - tw
+	let left = rightSide <= maxLeft ? rightSide : leftSide >= minLeft ? leftSide : maxLeft
+	let top: number
+	if (opts.phone) {
+		const navInset = Math.max(0, opts.navInset ?? 0)
+		const dockBottom = Math.max(minTop, maxTop - navInset)
+		const alignedTop = clamp(ay + (ab - ay - th) / 2, minTop, dockBottom)
+		const sideFits = rightSide <= maxLeft || leftSide >= minLeft
+		if (sideFits && alignedTop + th > ay && alignedTop < ab) {
+			top = alignedTop
+		} else {
+			const roomAbove = ay - (minTop + th)
+			const roomBelow = dockBottom - ab
+			left = maxLeft
+			top = roomBelow >= menuClearance || roomBelow >= roomAbove ? dockBottom : minTop
+		}
+	} else {
+		top = ay - desktopGap - th
+		if (top < minTop) {
+			const below = ab + desktopGap
+			top = below <= maxTop ? below : minTop
+		}
+	}
+	left = clamp(left, minLeft, maxLeft)
+	top = clamp(top, minTop, maxTop)
+	const horizontalOrigin = left <= minLeft + 0.5 ? "left" : left >= maxLeft - 0.5 ? "right" : "center"
+	return { left, top, origin: `${horizontalOrigin} ${top <= minTop + 0.5 ? "top" : "bottom"}` }
+}
+
+/**
+ * 批注面板的桌面锚定定位：右侧 → 左侧 → 下方 → 上方，最后夹回可用区。
+ * 顺序与 UNagent `placeAnnotationPanel` 一致，坐标同样使用宿主本地坐标系。
+ */
+export function placeAnchoredPanel(
+	anchor: DOMRect | null,
+	size: Size,
+	bounds: Bounds,
+	opts: { gap?: number; margin?: number } = {},
+): Placement {
+	const margin = opts.margin ?? 8
+	const gap = opts.gap ?? 8
+	const originX = bounds.left ?? 0
+	const originY = bounds.top ?? 0
+	const bw = Math.max(0, bounds.width)
+	const bh = Math.max(0, bounds.height)
+	const tw = Math.max(0, size.width)
+	const th = Math.max(0, size.height)
+	if (!anchor || !isValidAnchor(anchor, bounds) || tw === 0 || th === 0 || bw === 0 || bh === 0) {
+		return placeFloating(anchor, size, bounds, { margin, gap })
+	}
+	const ax = anchor.left - originX
+	const ay = anchor.top - originY
+	const ar = anchor.right - originX
+	const ab = anchor.bottom - originY
+	const minLeft = originX + margin
+	const maxLeft = originX + bw - margin - tw
+	const minTop = originY + margin
+	const maxTop = originY + bh - margin - th
+	const candidates = [
+		{ left: ar + gap, top: ay, origin: "left top" },
+		{ left: ax - gap - tw, top: ay, origin: "right top" },
+		{ left: ax, top: ab + gap, origin: "left top" },
+		{ left: ax, top: ay - gap - th, origin: "left bottom" },
+	]
+	const fits = (candidate: { left: number; top: number }): boolean =>
+		candidate.left >= minLeft - 0.5
+		&& candidate.left <= maxLeft + 0.5
+		&& candidate.top >= minTop - 0.5
+		&& candidate.top <= maxTop + 0.5
+	const first = candidates.find(fits) ?? candidates[0]!
+	return {
+		left: clamp(first.left, minLeft, Math.max(minLeft, maxLeft)),
+		top: clamp(first.top, minTop, Math.max(minTop, maxTop)),
+		origin: first.origin,
 	}
 }

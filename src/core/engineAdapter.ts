@@ -1,3 +1,5 @@
+import { addHighlightCommentMarker, COMMENT_MARKER_CLASS } from "./highlightCommentMarker";
+import { markerDebugOn, markerLog } from "./markerDebug";
 // 必须在 foliate 模块前求值：插件重载时其 customElements.define 会重复注册抛错
 import "./foliateGuard";
 import "../../vendor/foliate-js/view.js";
@@ -24,9 +26,11 @@ import { info as debugInfo, warn as debugWarn } from "./debugLog";
 import { isTxtFile, makeTxtBook } from "./txtBook";
 import { hasCoreModal, focusModalPrimary } from "./modalFocusGate";
 import { OBSIDIAN_IFRAME_DOM_COMPAT_JS } from "./iframeDomCompat";
+import { bindFrameSidebarTouch } from "./frameSidebarTouch";
 import { isResourceEnabled, resolveResourceReference } from "./resourceStore";
 import { refreshHighlightPalette } from "./obsidianCapabilities";
 import { openExternalLink } from "./externalLink";
+import { clearSelectionOutline, SELECTION_FILL_CLEAR_CSS, showSelectionOutline } from "../ui/selectionOutline";
 
 /* —— 一次性测量探针/引擎宿主层的固定样式：官方 lint 禁止 `el.style.x = "字面量"`，
    统一收敛成模块常量后按变量赋值（值与注入时机逐字节不变，只是不再触发规则）。 —— */
@@ -34,8 +38,6 @@ const SPACING_PROBE_CSS = "position:absolute;visibility:hidden;pointer-events:no
 const COLOR_PROBE_CSS = "position:absolute;visibility:hidden;pointer-events:none";
 const DISPLAY_BLOCK = "block";
 const DISPLAY_NONE = "none";
-const SCROLL_BEHAVIOR_AUTO = "auto";
-const OVERFLOW_HIDDEN = "hidden";
 /** 章节 frame 的基础样式。宽度走 `--ur-frame-w` 变量（默认 100% = 跟随阅读区）：
  *  设备模式只需覆盖这一个变量，摘档时删掉它就自动回到 100% —— 不必在代码里
  *  再写一份 `100%` 字面量，也就不会有「两处宽度各改一半」的经典走样。 */
@@ -401,6 +403,9 @@ export interface EngineHandlers {
 	onFootnoteRender: (view: RawFoliateView, href: string, anchor?: { x: number; y: number }) => void
 	onInlineFootnote: (html: string, href: string, jump?: () => void, anchor?: { x: number; y: number }, desktopHover?: boolean) => void
 	onShowAnnotation: (cfi: string, range: Range | null) => void
+	onShowHighlightComment?: (cfi: string) => void
+	/** 三方插件（UNagent bot）点中草稿批注的角标：原样回传宿主侧 id。 */
+	onExternalAnnotationClick?: (id: string) => void
 	onFrameReady?: (doc: Document) => void
 	/** iframe 内键盘全量上抛：复用 handleKey（命令热键执行 + 宿主转发 + 翻页） */
 	onFrameKey?: (e: KeyboardEvent) => void
@@ -420,40 +425,6 @@ export interface EngineHandlers {
 	/** 派生目录标题（buildSectionNav 后台解析）完成后通知宿主增量刷新目录面板。
 	 *  开书不再等待全书章节标题解析（首屏提速），此回调保证目录最终完整。 */
 	onNavDerived?: () => void
-	/** 连续模式 iframe 内识别到横向滑动（srcdoc 同源内识别后直接函数调用上来）。
-	 *  宿主把它原样转发给 Obsidian 原生 swipe（workspace.trigger("swipe", info)），
-	 *  即可完整复用原生跟手开合侧栏。返回是否被接收——未被接收时引擎立即放弃
-	 *  本手势、放行默认滚动。 */
-	onSwipe?: (info: FrameSwipeInfo) => boolean | void
-}
-
-/** 连续模式 iframe 内横向手势 → 宿主原生侧栏手势的桥接载荷。
- *  字段与 Obsidian 原生 `swipe` 事件同构（obsidian.asar 的 Rm 识别器产物），
- *  宿主只需补上 evt/targetEl 等无关键即可直接 trigger，无需另造手势协议。
- *
- *  **坐标系：全部是宿主视口坐标**（与原生 Rm 在宿主 document 上读到的一致）。
- *  iframe 局部的 clientX/clientY 已由桥加上 frame 元素的视口矩形左上角换算过来——
- *  原生订阅者（尤其抽屉的 `window.innerHeight - e.startY < safeAreaBottom` 闸）
- *  按宿主视口解释这些数，传 iframe 局部坐标会让闸恒真、整个手势被静默丢弃。 */
-export interface FrameSwipeInfo {
-	/** 起手点（touchstart 坐标，宿主视口坐标系） */
-	startX: number
-	startY: number
-	/** 当前点（触发定轴的那一帧坐标，宿主视口坐标系） */
-	x: number
-	y: number
-	/** 同步注册接收方回调：原生 WorkspaceDrawer 收到 swipe 事件时会立即调用它，
-	 *  取回 move/cancel/finish 逐帧驱动侧栏。未被调用即视为「无人接收」。 */
-	registerCallback: (cb: FrameSwipeCallback) => void
-}
-
-/** 原生手势回调协议（与 obsidian.asar 内 `e.registerCallback({move,cancel,finish})`
- *  完全一致，以便把原生抽屉实现直接当实现用） */
-export interface FrameSwipeCallback {
-	move: (x: number, y: number) => void
-	cancel: () => void
-	/** v = 位移 + 1000×速度（原生 touchend 的合成量，抽屉据此判定开/合阈值） */
-	finish: (x: number, y: number, v: number) => void
 }
 
 interface FoliateRenderer extends HTMLElement {
@@ -927,6 +898,7 @@ ${imageRule}
 ${glassRule}
 ${paraIndentRule}
 html {
+	--ur-selection-accent: ${accent};
 	font-size: ${app.fontSize}px !important;
 }
 ${LEGACY_FONT_SIZE_RULES}
@@ -1081,7 +1053,33 @@ interface HLStyledEl {
 	prevShadow: string
 }
 
+/** 三方插件（UNagent bot）递进来的**草稿批注**：只画装饰、不落盘、不进 UNreader
+ *  自己的标注列表。宿主在 iframe 外物理上画不进章节正文，所以这条通道必须由引擎
+ *  提供（见 setExternalAnnotations）。 */
+export interface ExternalAnnotationItem {
+	/** 宿主侧的稳定 id（UNagent 批注节点 id），点击角标时原样回调。 */
+	id: string
+	/** 选区 CFI；缺失时只能按 textHint 在已渲染章节里反查。 */
+	cfi: string | null
+	/** 选中原文：既是 CFI 两种口径的判据，也是 CFI 缺失时的反查兜底。 */
+	text: string
+	/** 1-based 序号，印在圆形角标上；缺省时不画角标。 */
+	index?: number
+	/** 批注正文：hover 预览用（桌面端）。 */
+	comment?: string
+	/** 限定只在这份内容里画（书籍路径 / `feed://…`）；不匹配当前内容时整条忽略。 */
+	sourcePath?: string
+}
+
+/** 一条外部批注在某个章节 frame 里已画出的视觉。 */
+interface ExtAnnoVisual {
+	els: HTMLElement[]
+	marker: HTMLElement | null
+	range: Range | null
+}
+
 interface ContFrame {
+	stopSidebarTouch?: () => void
 	idx: number
 	iframe: HTMLIFrameElement
 	doc: Document | null
@@ -1102,140 +1100,6 @@ interface ContFrame {
 	/** 已落地的设备视口签名（`宽|缩放比`）：重算路径每帧都跑，签名不变就不写样式。 */
 	deviceSig?: string
 }
-
-/** 连续模式 iframe 内侧栏手势桥（内联进 srcdoc 末尾的 <script>）。
- *
- *  为什么必须放进 iframe：连续模式每章渲成一个 srcdoc iframe，触摸落在 iframe
- *  里的**不会冒泡到宿主 document**，Obsidian 挂在 workspace.containerEl 上的
- *  swipe 识别器（obsidian.asar 的 Rm）拿不到 touchstart → 正文区域的左右滑动
- *  永远开不出侧栏。宿主侧的「边缘热区」只能覆盖屏幕最外侧一条，覆盖不了正文。
- *
- *  为什么用直接函数调用而非 postMessage：srcdoc 与本插件同源（allow-same-origin），
- *  iframe 内可直接访问 window.parent.__unreaderSwipe。跳过结构化克隆与异步投递，
- *  每帧 move 的开销与原生 touch 监听同级 —— 跟手拖拽不掉帧。postMessage 的版本
- *  每帧一次跨文档消息 + 事件对象序列化，实测迟滞明显。
- *
- *  **上报坐标必须换算到「宿主视口坐标系」，不能直接传 touch 的 clientX/clientY**：
- *  iframe 内拿到的 touch 坐标是相对 **iframe 自身视口**的，而原生 Rm 跑在宿主
- *  document 上、拿到的是**宿主视口**坐标，原生所有订阅者都按宿主视口解释这些数
- *  （抽屉的 `--safe-area-inset-bottom` 闸直接写 `window.innerHeight - e.startY`）。
- *  连续模式第一章之后的每个 frame 顶端都在视口上方（读到半截时 rect.top 可达
- *  -2000+），两者能差出成百上千 px。不换算的后果不是「略有偏差」而是**整条链路失效**：
- *  手机（isPhone）上抽屉首行守卫 `if (innerHeight - e.startY < safeAreaBottom) return`
- *  恒真 → 连 registerCallback 都不会被调用 → 插件判「无人接收」放弃手势 →
- *  在正文区域横滑永远开不出侧栏。故每次上报前加上 frame 元素的视口矩形左上角。
- *
- *  **换算必须连带缩放比 k（设备模式）**：网页设备模式会给 frame 一个固定的布局视口
- *  再用 zoom 整体缩到阅读区宽度（engineAdapter.setWebDevice），此时帧内 CSS px ≠ 宿主 px，
- *  差一个 k。k 由宿主给出（`B.scale()`，non-webLayout 恒为 1 ⇒ 与旧行为逐字节一致），
- *  **起手时读一次**：手势期间读会受祖先 transform（抽屉推出式开合）影响，
- *  而 getBoundingClientRect 是含 transform 的，反推出的 k 会随动画漂移。
- *  漏乘 k 不会让手势失效，但抽屉会以 1/k 的速度脱离手指（k≈0.3 时快 3 倍多），
- *  8px 死区也缩成 2~3 个物理 px（纵向滚动的微抖就能锁成横滑、误开侧栏）。
- *
- *  识别逻辑对齐原生 Rm()：首个有效位移定轴（|dx|>|dy| → 横向），定轴前完全放行
- *  （纵向滚动照旧由浏览器合成器处理），定轴后才向宿主上报序列。8px 触控死区比
- *  原生更稳：原生拿第一个 touchmove 定轴，手指微抖就会锁死成纵向。
- *
- *  **选区闸必须用「手势期间选区有没有变长」判据，不能照抄原生的 `getSelection()`**：
- *  原生 Rm 跑在宿主 document 上，它读到的是宿主选区——而 iframe 内的选区对宿主
- *  `window.getSelection()` 永远不可见（见 getReaderSelection 的存在理由）。也就是说
- *  原生的这行判据在正文 iframe 场景里**恒为假、从不生效**。我们的桥跑在 iframe 内部，
- *  同一个调用读到的是**整个正文的选区**，照抄过来就变成：只要正文里有任何选中文字，
- *  之后每一次横滑都被判成「划词」直接放弃 → 侧栏再也滑不出来（实机 bug）。
- *  正确判据：起手时快照选区文本 sel0，定轴时只在选区**变长（或从无到有）**时才放弃——
- *  拖选区手柄拉长、从空选区划出新选区都命中；而「已有选区但没动它」放行，这正是
- *  用户要的：选完字再横滑调侧栏。只比长度不比相等：部分平台的 touchstart 会把选区
- *  归一化到词边界（等长或变短），用 `!==` 判等会误杀正常横滑。
- *
- *  350ms 长按闸：起手后超过 350ms 才产生首个位移的，判为长按（划词/放大镜/
- *  上下文菜单）而非滑动，直接放弃。原生 Rm 用 200ms 做同样的事；这里放宽是因为
- *  200ms 会误杀「手先落稳再滑」的慢起手。
- *
- *  监听器全部 passive、绝不 preventDefault：横向分量由宿主侧冻结滚动容器接管，
- *  纵向分量留给浏览器。这样不会把 iframe 内的滚动从合成器快路径拖回主线程
- *  （原生识别器用的是 non-passive touchmove，代价是整段滚动都要等主线程）；
- *  在宿主里加 non-passive 监听反而会明显拖慢纵向滚动。 */
-const SIDEBAR_SWIPE_BRIDGE_JS = `(function(){
-var W;try{W=window.parent}catch(e){return}
-var B=W&&W.__unreaderSwipe;
-if(!B||!B.active)return;
-var D=document;
-var id=null,sx=0,sy=0,lx=0,ly=0,t0=0,lt=0,vx=0,axis="",dead=false,sel0="",kk=1;
-/* 宿主给的本帧缩放比（设备模式；非网页通道恒为 1）。起手读一次并缓存整个手势：
-   手势期间祖先会被抽屉 transform，而 rect 含 transform，逐帧重读会得到漂移的值。 */
-function kOf(){try{var f=B.scale;if(typeof f==="function"){var v=f();if(v>0&&v<=1)return v}}catch(e){}return 1}
-/* iframe 左上角在**宿主视口**中的偏移。原生订阅者（抽屉 safe-area 闸、下拉动作）
-   都按宿主视口解释 startX/startY/x/y，iframe 局部的 clientX/clientY 必须加上它。
-   每次上报都重读：侧栏推出式开合会把 frame 连同祖先一起 transform，偏移随之变化
-   （手势期间祖先只会被 transform 推动，transform 不脏布局 → 这次重读只做样式计算，
-   不触发重排，开销与原生监听同级）。加减的都是同一个偏移量，故位移量不受影响。 */
-function ox(){var f=null;try{f=window.frameElement}catch(e){}if(!f||!f.getBoundingClientRect)return null;try{var r=f.getBoundingClientRect();return {x:r.left,y:r.top}}catch(e){return null}}
-function pick(e){
-  var i,a=e.changedTouches;
-  for(i=0;i<a.length;i++){if(a[i].identifier===id)return a[i]}
-  a=e.touches;
-  for(i=0;i<a.length;i++){if(a[i].identifier===id)return a[i]}
-  return null;
-}
-function ignored(e){
-  var n=e.target;
-  while(n&&n.nodeType===1){
-    if(n.dataset&&n.dataset.ignoreSwipe)return true;
-    n=n.parentNode;
-  }
-  return false;
-}
-function selText(){
-  try{var s=window.getSelection?window.getSelection():null;return s?String(s).trim():""}catch(e){return ""}
-}
-function stop(){id=null;axis="";dead=false;vx=0;sel0=""}
-function onStart(e){
-  if(e.touches.length>1){if(axis==="x")B.cancel();stop();return}
-  if(ignored(e))return;
-  var t=e.touches[0];
-  kk=kOf();
-  id=t.identifier;sx=lx=t.clientX;sy=ly=t.clientY;t0=lt=Date.now();vx=0;axis="";dead=false;sel0=selText();
-}
-function onMove(e){
-  if(id===null||dead)return;
-  var t=pick(e);if(!t)return;
-  var x=t.clientX,y=t.clientY;
-  if(!axis){
-    /* 死区与位移一律换算到宿主 px（= 手指物理位移的量级）：帧内 px 在设备模式下
-       是物理位移的 1/k 倍，直接拿帧内 px 比 8 会让死区缩成 2~3 个物理 px。 */
-    var dx=(x-sx)*kk,dy=(y-sy)*kk,ax=Math.abs(dx),ay=Math.abs(dy);
-    if(ay>=8&&ay>ax){dead=true;return}
-    if(ax<8||ax<=ay)return;
-    if(Date.now()-t0>350){dead=true;B.note&&B.note("longpress");return}
-    var cur=selText();
-    if(cur&&cur.length>(sel0?sel0.length:0)){dead=true;B.note&&B.note("selection");return}
-    var o0=ox(),hx=o0?o0.x:0,hy=o0?o0.y:0;
-    if(!B.begin({startX:hx+sx*kk,startY:hy+sy*kk,x:hx+x*kk,y:hy+y*kk})){dead=true;B.note&&B.note("rejected");return}
-    axis="x";
-  }
-  var now=Date.now(),dt=now-lt;
-  if(dt>0)vx=vx*0.8+((x-lx)/dt)*0.2;
-  lt=now;lx=x;ly=y;
-  var o=ox(),px=o?o.x:0,py=o?o.y:0;
-  B.move(px+x*kk,py+y*kk);
-}
-function onEnd(e){
-  if(axis==="x"&&!dead){
-    var t=pick(e),x=t?t.clientX:lx,y=t?t.clientY:ly;
-    var o=ox(),px=o?o.x:0,py=o?o.y:0;
-    /* 收尾速度同样在帧内坐标系里（vx = Δpx/ms），一并换算 —— 抽屉内部的
-       开/合阈值拿它跟宿主 px 比。 */
-    B.finish(px+x*kk,py+y*kk,((x-sx)+1000*vx)*kk);
-  }
-  stop();
-}
-function onCancel(){if(axis==="x"&&!dead)B.cancel();stop()}
-D.addEventListener("touchstart",onStart,{passive:true});
-D.addEventListener("touchmove",onMove,{passive:true});
-D.addEventListener("touchend",onEnd,{passive:true});
-D.addEventListener("touchcancel",onCancel,{passive:true});
-})();`
 
 export class EngineAdapter {
 	/** 渐进式加载批次大小：初始与每批预取的章节数 */
@@ -1296,6 +1160,8 @@ export class EngineAdapter {
 	private lastAppearance: AppearanceSettings | null = null
 	private contSectionEls = new Map<number, HTMLElement>()
 	private contFrames = new Map<number, ContFrame>()
+	/** 当前挂虚线框的章节文档：跨章换选区时只清上一章，不触碰别处。 */
+	private outlineDoc: Document | null = null
 	/** 渲染在途的章节（`renderSection` 尚未返回）。
 	 *  占位记录没有 iframe，仅凭 `contFrames` 里有记录无法判断「renderSection 还在跑」还是
 	 *  「上一轮静默夭折」：把在途当陈旧会重复渲染出双 iframe，把陈旧当在途则目标章永远等不到。
@@ -1308,17 +1174,7 @@ export class EngineAdapter {
 	/** 当前是否有生效背景图（frame 的 color-scheme 画布填充开关，见 loadContinuousTheme） */
 	private contImgActive = false
 
-	/* ---------------- 侧栏手势桥（连续模式 iframe → Obsidian 原生 swipe） ----------------
-	 * 触摸落在 srcdoc iframe 内不会冒泡到宿主，原生识别器收不到 touchstart；
-	 * 由 SIDEBAR_SWIPE_BRIDGE_JS 在 iframe 内识别横向手势、直接函数调用回来，
-	 * 这里再转交 readerView → workspace.trigger("swipe", ...)，复用原生抽屉。 */
-	/** 原生抽屉（或其它 swipe 订阅者）在 trigger 中同步注册的跟手回调 */
-	private swipeCb: FrameSwipeCallback | null = null
-	/** 手势期间的连续容器滚动快照。**起手只读、不写样式**：给装着 N 个 iframe 的
-	 *  滚动容器改 overflow 会强制整棵子树重排，而手势起手那一帧正是侧栏刚现身、
-	 *  原生也在改布局的时刻，任何重排都肉眼可见（实机「划出侧栏一刻卡一下」）。
-	 *  只有真的检测到漂移才升级为冻结——纯横向手势下这里全程零写入。 */
-	private swipeScroll: { el: HTMLElement; top: number; frozen: boolean; behavior: string } | null = null
+
 	private contBaseCfi = new Map<number, string>()
 	/** 连续模式已渲染的高亮：`range` 是与覆盖矩形同源的**真实文档 Range**（CFI 还原），
 	 *  点高亮/按坐标命中时以它为准 —— 别再退回按文本反查（见 renderHighlightIn 注释）。
@@ -1329,6 +1185,13 @@ export class EngineAdapter {
 	 *  renderHighlightIn 会提前返回；replay 时必须还能拿到它——否则旧格式 CFI
 	 *  （元素边界塔成 `:1`、两端同一文本偏移）在重放时既解不出范围、也没有文本兜底。 */
 	private hlTextHints = new Map<string, string>()
+	/** 三方插件（UNagent bot）递进来的草稿批注：整份替换，**不落盘**。
+	 *  翻页/重排后靠 `replayExternalAnnotationsFor` 按章重放 —— 这正是「刚批注能看到
+	 *  图标、翻几页回来就没了」的根因（原先宿主把角标画在活选区上）。 */
+	private extAnnos: ExternalAnnotationItem[] = []
+	/** 外部批注已画出的视觉：key = `${id}`。按 id 记账，同一段文字上的多条批注
+	 *  各自一份角标，互不覆盖。 */
+	private extAnnoVisuals = new Map<string, ExtAnnoVisual>()
 	/** 帧内布局变化（图片/视频后加载、字体晚到）后的高亮重锚防抖定时器（按章）。 */
 	private hlReflowTimers = new Map<number, number>()
 	private contRaf = 0
@@ -1396,23 +1259,6 @@ export class EngineAdapter {
 		// 必须在 addEventListener 之前赋值：listener 内通过 this.el?.book 探测格式
 		this.el = el
 		this.handlers = handlers
-		// 侧栏手势桥（host 侧）：srcdoc iframe 与本插件同源，iframe 内识别到横向
-		// pan 后直接函数调用进来（无 postMessage 序列化/异步延迟）。仅移动端启用；
-		// 桌面保持原样（Obsidian 原生 Rm 本身就 `if(!Gl.isMobile) return`）。
-		const hostWin = window as unknown as { __unreaderSwipe?: unknown }
-		hostWin.__unreaderSwipe = {
-			active: isMobileLike(),
-			begin: (p: { startX: number; startY: number; x: number; y: number }) => this.beginFrameSwipe(p),
-			move: (x: number, y: number) => this.moveFrameSwipe(x, y),
-			finish: (x: number, y: number, v: number) => this.finishFrameSwipe(x, y, v),
-			cancel: () => this.cancelFrameSwipe(),
-			// 设备模式（网页原样通道）的缩放比：帧内 CSS px → 宿主 px 的换算系数，
-			// 见 SIDEBAR_SWIPE_BRIDGE_JS。非网页通道恒为 1。
-			scale: () => this.webDeviceScale(),
-			// iframe 侧放弃手势时回报原因（长按/选区/无人接收）。仅进调试缓冲，
-			// 开关关闭时是空调用——实机排查「滑了没反应」时唯一能定位断点的信号。
-			note: (reason: string) => debugInfo("[swipe] iframe abandon:", reason),
-		}
 		el.addEventListener("relocate", ev => {
 			const d = foliateDetail<FoliateRelocateDetail>(ev)
 			// 第一次 relocate 时确定书格式（el.book 在 open 之后才可访问，open 后第一次推回正常字段）
@@ -1619,6 +1465,7 @@ export class EngineAdapter {
 		const el = this.el
 		if (!el) throw new Error("Engine not mounted")
 		this.highlights.clear()
+		this.commentedHighlights.clear()
 		this.tocIdBySection.clear()
 		this.sortedTocSections = []
 		this.restorePending = null
@@ -1767,6 +1614,7 @@ export class EngineAdapter {
 		const el = this.el
 		if (!el) throw new Error("Engine not mounted")
 		this.highlights.clear()
+		this.commentedHighlights.clear()
 		// 当前唯一支持的阅读模式：连续滚动（分页模式已删除）
 		return this.loadContinuous(target, lastLocation, appearance)
 	}
@@ -2908,16 +2756,255 @@ export class EngineAdapter {
 		return null;
 	}
 
+	/** 与标注列表同步，布局重排时则随高亮矩形一起重新挂载。 */
+	syncHighlightCommentMarkers(items: readonly { anchor: string; comment?: string }[]): void {
+		const commented = items.filter(item => item.comment?.trim())
+		this.commentedHighlights = new Set(commented.map(item => item.anchor))
+		this.highlightComments = new Map(commented.map(item => [item.anchor, item.comment!.trim()]))
+		// 数字角标序号：按批注在列表中的先后 1-based 编号（对齐 UNagent bot 的批注序号）。
+		// 序号跟着 anchor 走，重排/重绘时同一条批注始终显示同一个数字。
+		this.commentIndexes = new Map(commented.map((item, i) => [item.anchor, i + 1]))
+		for (const [cfi, data] of this.contHL) this.syncHighlightCommentMarker(cfi, data.els)
+		if (this.markerDebugOn()) {
+			markerLog("sync", {
+				items: items.length,
+				commented: commented.length,
+				contHL: this.contHL.size,
+				cont: this.isContinuous,
+				rendered: this.continuousRendered,
+				match: commented.filter(i => this.contHL.has(i.anchor)).length,
+				anchors: commented.map(i => i.anchor.slice(0, 30)),
+				keys: [...this.contHL.keys()].map(k => k.slice(0, 30)),
+			})
+		}
+	}
+
+	private syncHighlightCommentMarker(cfi: string, boxes: HTMLElement[]): void {
+		const first = boxes[0]
+		if (!first) {
+			if (this.markerDebugOn()) markerLog("marker", { cfi: cfi.slice(0, 40), error: "no-boxes" })
+			return
+		}
+		const marker = first.querySelector<HTMLElement>(`.${COMMENT_MARKER_CLASS}`)
+		const comment = this.commentTextFor(cfi)
+		const index = this.commentIndexes.get(cfi)
+		if (marker && (marker.dataset.previewComment !== comment || marker.dataset.index !== String(index))) marker.remove()
+		if (!this.commentedHighlights.has(cfi)) marker?.remove()
+		else if (!first.querySelector(`.${COMMENT_MARKER_CLASS}`)) addHighlightCommentMarker(first, {
+			comment,
+			quote: this.contHL.get(cfi)?.text,
+			index,
+			onActivate: () => this.handlers?.onShowHighlightComment?.(cfi),
+		})
+		if (this.markerDebugOn()) {
+			const now = first.querySelector<HTMLElement>(`.${COMMENT_MARKER_CLASS}`)
+			const doc = first.ownerDocument
+			const styleEl = doc?.getElementById("unreader-comment-marker-style")
+			let info: Record<string, unknown> = {
+				cfi: cfi.slice(0, 40),
+				commented: this.commentedHighlights.has(cfi),
+				index: index ?? null,
+				commentLen: comment.length,
+				boxes: boxes.length,
+				hasMarker: !!now,
+				numbered: now?.classList.contains("is-numbered") ?? false,
+				markerIndex: now?.dataset.index ?? null,
+				styleInjected: !!styleEl,
+				hlConnected: first.isConnected,
+			}
+			if (now) {
+				const r = now.getBoundingClientRect()
+				const cs = doc.defaultView?.getComputedStyle(now)
+				const hlCs = doc.defaultView?.getComputedStyle(first)
+				const num = now.querySelector<HTMLElement>(".unreader-comment-marker-num")
+				const numCs = num ? doc.defaultView?.getComputedStyle(num) : null
+				info = {
+					...info,
+					rect: `${r.x.toFixed(0)},${r.y.toFixed(0)} ${r.width.toFixed(0)}x${r.height.toFixed(0)}`,
+					vis: cs?.visibility,
+					disp: cs?.display,
+					op: cs?.opacity,
+					hlOverflow: hlCs?.overflow,
+					hlZ: hlCs?.zIndex,
+					numBg: numCs?.backgroundColor ?? null,
+					numSize: numCs ? `${numCs.width}x${numCs.height}` : null,
+					numText: num?.textContent ?? null,
+				}
+			}
+			markerLog("marker", info)
+		}
+	}
+
+	/** 批注图标诊断开关：`localStorage["unreader-marker-debug"] === "1"`。 */
+	private markerDebugOn(): boolean {
+		return markerDebugOn()
+	}
+
+	private commentTextFor(cfi: string): string {
+		return this.highlightComments.get(cfi) ?? ""
+	}
+
+	private commentedHighlights = new Set<string>()
+	private highlightComments = new Map<string, string>()
+	private commentIndexes = new Map<string, number>()
+
+	/* ---------------- 三方插件（UNagent bot）的草稿批注装饰 ---------------- */
+
+	/** 整份替换外部批注并立即在已渲染章节里重画。
+	 *
+	 *  宿主（UNagent）在 iframe 外**物理上**画不进章节正文：既拿不到 iframe 内的
+	 *  Range，也没法把样式注进 frame 文档。所以「批注行底色 + 数字角标」必须由引擎
+	 *  在 frame 内画，宿主只负责把「哪几条、指向哪段文字」递进来。
+	 *
+	 *  ⚠️ 只画装饰：**不写 annotations、不落盘、不进 UNreader 自己的标注列表**。
+	 *  bot 批注是发给 AI 的草稿引用，与用户的高亮/批注是两套数据，绝不能互相污染。
+	 *
+	 *  传空数组 = 清空全部外部批注。`sourcePath` 与当前内容不符的条目直接忽略
+	 *  （换书后旧书的批注不能画到新书上）。 */
+	setExternalAnnotations(items: readonly ExternalAnnotationItem[]): void {
+		const next = items.filter(item => item && typeof item.id === "string" && item.id.trim())
+		this.extAnnos = next.map(item => ({ ...item }))
+		// 整份替换：先清掉所有旧视觉，再按新表重画。旧 id 不在新表里的必须消失。
+		for (const visual of this.extAnnoVisuals.values()) this.clearExternalAnnotationVisual(visual)
+		this.extAnnoVisuals.clear()
+		if (!this.isContinuous || !this.continuousRendered) return
+		for (const [idx] of this.contFrames) this.replayExternalAnnotationsFor(idx)
+	}
+
+	/** 一条外部批注此刻在**宿主坐标系**里的矩形；该章未渲染/解不出范围时返回空表。
+	 *  宿主用它给批注面板定位（面板必须贴在正文旁，而不是飞到视口左上角）。 */
+	getExternalAnnotationRects(id: string): { left: number; top: number; right: number; bottom: number }[] {
+		const visual = this.extAnnoVisuals.get(id)
+		if (!visual?.range) return []
+		const doc = visual.range.startContainer?.ownerDocument
+		if (!doc || !visual.range.startContainer.isConnected) return []
+		const frame = doc.defaultView?.frameElement as HTMLElement | null
+		let offsetLeft = 0
+		let offsetTop = 0
+		try {
+			const frameRect = frame?.getBoundingClientRect()
+			if (frameRect && Number.isFinite(frameRect.left) && Number.isFinite(frameRect.top)) {
+				offsetLeft = frameRect.left
+				offsetTop = frameRect.top
+			}
+		} catch { /* frame 已卸载：按无偏移返回 */ }
+		const out: { left: number; top: number; right: number; bottom: number }[] = []
+		try {
+			for (const rect of Array.from(visual.range.getClientRects())) {
+				if (!(rect.width > 0) || !(rect.height > 0)) continue
+				if (![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)) continue
+				out.push({
+					left: rect.left + offsetLeft,
+					top: rect.top + offsetTop,
+					right: rect.right + offsetLeft,
+					bottom: rect.bottom + offsetTop,
+				})
+			}
+		} catch { /* Range 已脱钩 */ }
+		return out
+	}
+
+	private clearExternalAnnotationVisual(visual: ExtAnnoVisual): void {
+		for (const el of visual.els) { try { el.remove() } catch { /* ignore */ } }
+		try { visual.marker?.remove() } catch { /* ignore */ }
+	}
+
+	/** 在指定章节 frame 里重放该章的外部批注。
+	 *  与 `replayHighlightsFor` 并列：frame 就绪、布局重排、主题变化时都要跑一遍，
+	 *  否则翻页回来装饰就没了（这正是用户报的「翻几页后图标消失」）。 */
+	private replayExternalAnnotationsFor(idx: number): void {
+		const frame = this.contFrames.get(idx)
+		const doc = frame?.doc
+		if (!doc?.body) return
+		// 先清掉这一章里所有旧视觉（frame 可能被重渲染过，旧节点已脱钩）。
+		for (const [id, visual] of Array.from(this.extAnnoVisuals)) {
+			const belongs = visual.range?.startContainer?.ownerDocument === doc
+			if (!belongs) continue
+			this.clearExternalAnnotationVisual(visual)
+			this.extAnnoVisuals.delete(id)
+		}
+		for (const item of this.extAnnos) this.renderExternalAnnotationIn(idx, item)
+	}
+
+	private renderExternalAnnotationIn(idx: number, item: ExternalAnnotationItem): void {
+		const frame = this.contFrames.get(idx)
+		const doc = frame?.doc
+		if (!doc?.body) return
+		if (!this.externalAnnotationBelongsHere(item, idx)) return
+		const text = item.text?.trim() ?? ""
+		const cfi = item.cfi?.trim() ?? ""
+		if (!text && !cfi) return
+		// CFI 优先（两种历史口径都试，用原文判谁对）；解不出或文本对不上时按原文反查。
+		let range: Range | null = null
+		if (cfi) range = this.rangeFromAnyCfi(doc, cfi, text || undefined)
+		const squeeze = (s: string): string => s.replace(/\s+/g, "")
+		if ((!range || (text && squeeze(range.toString()) !== squeeze(text))) && text) {
+			try { range = this.findRangeInElement(doc.body, text) } catch { /* ignore */ }
+		}
+		if (!range || !range.toString().trim()) return
+
+		const bodyRect = doc.body.getBoundingClientRect()
+		const els: HTMLElement[] = []
+		try {
+			for (const rct of this.coverRectsForRange(doc, range)) {
+				// ⚠️ 必须用**全局** `createDiv()`（同 renderHighlightIn）：章节 iframe 是独立
+				// realm，frame 文档上没有 Obsidian 的 DOM 助手。
+				const box = createDiv()
+				box.className = "unreader-ext-anno-rect"
+				box.dataset.extAnnoId = item.id
+				box.style.cssText = `left:${rct.left - bodyRect.left}px;top:${rct.top - bodyRect.top}px;width:${rct.width}px;height:${rct.height}px;`
+				doc.body.appendChild(box)
+				els.push(box)
+			}
+		} catch { /* 单条失败不拖垮整章 */ }
+		if (!els.length) return
+
+		// 数字角标挂在第一个覆盖矩形上（同 UNreader 自己的批注角标口径）。
+		let marker: HTMLElement | null = null
+		if (Number.isFinite(item.index) && (item.index ?? 0) > 0) {
+			try {
+				marker = addHighlightCommentMarker(els[0]!, {
+					comment: item.comment?.trim() || text,
+					quote: text,
+					index: item.index,
+					onActivate: () => this.handlers?.onExternalAnnotationClick?.(item.id),
+				})
+			} catch { /* 角标失败不影响底色 */ }
+		}
+		this.extAnnoVisuals.set(item.id, { els, marker, range })
+	}
+
+	/** 这条外部批注是否属于当前章节：优先按 CFI 的章节索引判，CFI 缺失时全章都试
+	 *  （靠原文反查，重复句由 findRangeInElement 取首个 —— 草稿批注宁可不画也不错画，
+	 *  所以只在 CFI 缺失时才退到这条）。 */
+	private externalAnnotationBelongsHere(item: ExternalAnnotationItem, idx: number): boolean {
+		const cfi = item.cfi?.trim() ?? ""
+		if (!cfi) return true
+		const fromCfi = this.sectionIndexFromPos(cfi)
+		return fromCfi == null || fromCfi === idx
+	}
+
 	addHighlight(cfi: string, colorName: string, textHint?: string): void {
 		if (!cfi) return
 		// 入口先记账（而不是只在 renderHighlightIn 里记）：分页/分区的 foliate
 		// addAnnotation 分支不会走到连续渲染，但换回连续时仍需这份判据文本。
 		if (textHint) this.hlTextHints.set(cfi, textHint)
+		// ⚠️ 章节索引必须在这里记一次账，**不管当前走哪条渲染分支**：
+		// 开书时 `restoreHighlights` 在 `load()` 返回后立刻跑，而 `continuousRendered`
+		// 要等 `renderContinuous` 结束才置 true —— 那一刻所有高亮都落到下面的 foliate
+		// `addAnnotation` 分支，既不进 `contHL` 也不进 `contHLByIndex`。连续渲染完成后
+		// `replayHighlightsFor(idx)` 只按 `contHLByIndex` 重放，这条高亮不在里面 →
+		// **正文里永远不渲染**（用户报的「侧栏有批注、正文高亮和图标都没有」）。
+		// 记账后 replay 才捡得到它；`renderHighlightIn` 里那份记账照旧保留（幂等）。
+		const idxForReplay = this.sectionIndexFromPos(cfi)
+		if (idxForReplay != null) {
+			const list = this.contHLByIndex.get(idxForReplay) ?? []
+			if (!list.includes(cfi)) this.contHLByIndex.set(idxForReplay, [...list, cfi])
+		}
 		if (this.isContinuous && this.continuousRendered) {
 			this.highlights.set(cfi, colorName)
-			const idx = this.sectionIndexFromPos(cfi)
-			if (idx == null) return
-			void this.renderHighlightIn(idx, cfi, colorName, textHint)
+			if (idxForReplay == null) return
+			void this.renderHighlightIn(idxForReplay, cfi, colorName, textHint)
 			return
 		}
 		if (!this.el) return
@@ -3073,15 +3160,20 @@ export class EngineAdapter {
 		try { this.syntheticBook?.destroy?.() } catch { /* ignore */ }
 		this.syntheticBook = null
 		this.bookFormat = "epub"
-		// 侧栏手势桥：撤掉全局入口并还原被冻结的滚动容器（view 关闭/换书时）
-		const hostWin = window as unknown as { __unreaderSwipe?: unknown }
-		try { delete hostWin.__unreaderSwipe } catch { /* ignore */ }
-		this.cancelFrameSwipe()
 		this.highlights.clear()
+		this.commentedHighlights.clear()
+		// 外部批注是「当前会话的草稿装饰」，随阅读器销毁一并作废：留着会在下次开书时
+		// 画到别的内容上（extAnnos 里的 sourcePath 只能挡住换书，挡不住同书重开）。
+		this.extAnnos = []
+		for (const visual of this.extAnnoVisuals.values()) this.clearExternalAnnotationVisual(visual)
+		this.extAnnoVisuals.clear()
 		this.footnoteHandler = null
 		if (this.contPruneTimer) { try { window.clearTimeout(this.contPruneTimer) } catch { /* ignore */ } this.contPruneTimer = 0 }
 		this.contSectionEls.clear()
+		if (this.outlineDoc) clearSelectionOutline(this.outlineDoc, this)
+		this.outlineDoc = null
 		this.contFrames.forEach(f => {
+			f.stopSidebarTouch?.()
 			try { f.ro?.disconnect() } catch { /* ignore */ }
 			for (const id of f.timers) { try { window.clearTimeout(id) } catch { /* ignore */ } }
 		})
@@ -3601,7 +3693,10 @@ export class EngineAdapter {
 		// 布局重新定位，否则标注停在旧位置、与文字脱节。等一帧让 reflow 落定再重绘。
 		window.requestAnimationFrame(() => {
 			if (!this.isContinuous) return
-			this.contFrames.forEach((_, idx) => this.refreshHighlightsFor(idx))
+			this.contFrames.forEach((_, idx) => {
+				this.refreshHighlightsFor(idx)
+				this.replayExternalAnnotationsFor(idx)
+			})
 		})
 	}
 
@@ -3712,98 +3807,6 @@ export class EngineAdapter {
 	 *  注意：iframe 内事件的 clientX 相对 iframe 自身视口，与顶层窗口坐标
 	 *  （getBoundingClientRect）不同系——ratio 必须用 iframe 视口宽度自算，
 	 *  否则 pane 有偏移时（Obsidian 桌面分栏）正中点击会被算到侧区丢弃。 */
-	/* ---------------- 侧栏手势桥实现（连续模式） ---------------- */
-
-	/** iframe 内横向手势定轴：同步转发给宿主（readerView → workspace.trigger("swipe")）。
-	 *  原生抽屉会在 trigger 调用栈内同步执行 registerCallback；只有拿到回调才算
-	 *  被接收。返回 false 表示无人接收（双侧栏都已展开/侧栏被钉住/非移动端），
-	 *  iframe 侧随即放弃本手势、不拦截任何默认行为。 */
-	private beginFrameSwipe(p: { startX: number; startY: number; x: number; y: number }): boolean {
-		this.cancelFrameSwipe()
-		let cb: FrameSwipeCallback | null = null
-		try {
-			this.handlers?.onSwipe?.({
-				startX: p.startX,
-				startY: p.startY,
-				x: p.x,
-				y: p.y,
-				registerCallback: c => { cb = c },
-			})
-		} catch (e) {
-			debugWarn("[swipe] onSwipe threw", e)
-		}
-		// 这一行是实机排查的分水岭：有 begin 无 accepted → 载荷到了宿主但没人接收
-		// （双侧栏都已展开 / 侧栏被钉住 / 非移动端）；连 begin 都没有 → iframe 侧
-		// 就没识别到（脚本没注入、触控没进 iframe，或被我自己的闸拦下，后者会
-		// 由 note 回报 longpress/selection）
-		debugInfo("[swipe] begin", `(${Math.round(p.startX)},${Math.round(p.startY)})`, "accepted=", !!cb)
-		if (!cb) return false
-		this.swipeCb = cb
-		// 只读快照，不写任何样式——起手这一帧正是抽屉登场帧，宿主布局最重，
-		// 此刻再往祖先链上写 overflow 会与原生重排叠加成一次可见卡顿。
-		this.beginScrollPin()
-		return true
-	}
-
-	/** 跟手帧：先钉回连续容器的滚动位置（若漂了），再驱动侧栏 */
-	private moveFrameSwipe(x: number, y: number): void {
-		this.pinScroll()
-		try { this.swipeCb?.move(x, y) } catch { /* ignore */ }
-	}
-
-	/** 抬手收尾：还原容器（与原生 touchend 里先 C() 再 finish 的顺序一致），
-	 *  再交还抽屉做开/合收尾动画（阈值判定在抽屉内部，用的是我们传入的 v）。 */
-	private finishFrameSwipe(x: number, y: number, v: number): void {
-		this.releaseScrollPin()
-		const cb = this.swipeCb
-		this.swipeCb = null
-		debugInfo("[swipe] finish", Math.round(x), Math.round(y), "v=", Math.round(v))
-		try { cb?.finish(x, y, v) } catch { /* ignore */ }
-	}
-
-	/** 手势作废（多指、touchcancel、新起手、view 销毁）：还原容器 + 抽屉回弹 */
-	private cancelFrameSwipe(): void {
-		this.releaseScrollPin()
-		const cb = this.swipeCb
-		this.swipeCb = null
-		if (cb) debugInfo("[swipe] cancel")
-		try { cb?.cancel() } catch { /* ignore */ }
-	}
-
-	/** 起手快照滚动位置（纯读，不碰样式） */
-	private beginScrollPin(): void {
-		const cont = this.continuousEl
-		this.swipeScroll = cont ? { el: cont, top: cont.scrollTop, frozen: false, behavior: "" } : null
-	}
-
-	/** 只在真的漂移时才动容器：首次漂移升级为冻结（overflow-y:hidden）并钉回原位，
-	 *  之后每帧只做一次读数比较。斜向手势把正文带滚时靠这里兜住。
-	 *  冻结时必须同时把 scroll-behavior 压成 auto：容器 CSS 是 `smooth`，
-	 *  程序化写 scrollTop 会走补间——跟手期间容器自己在缓动，正文看起来在抖，
-	 *  而且下一帧读到的仍不是目标值，pinScroll 会反复触发。 */
-	private pinScroll(): void {
-		const s = this.swipeScroll
-		if (!s || s.el.scrollTop === s.top) return
-		if (!s.frozen) {
-			s.frozen = true
-			s.behavior = s.el.style.scrollBehavior
-			s.el.style.scrollBehavior = SCROLL_BEHAVIOR_AUTO
-			s.el.style.overflowY = OVERFLOW_HIDDEN
-		}
-		s.el.scrollTop = s.top
-	}
-
-	private releaseScrollPin(): void {
-		const s = this.swipeScroll
-		this.swipeScroll = null
-		if (!s || !s.frozen) return
-		try {
-			s.el.scrollTop = s.top
-			s.el.style.removeProperty("overflow-y")
-			s.el.style.scrollBehavior = s.behavior
-		} catch { /* ignore */ }
-	}
-
 	private wireTapZone(d: Document): void {
 		const doc = d as Document & { __unreaderTapWired?: boolean }
 		if (doc.__unreaderTapWired) return
@@ -4066,15 +4069,13 @@ export class EngineAdapter {
 				this.wireFrame(idx, f)
 			}
 			const readyTag = `<script>(function(){var f=function(){try{var p=window.parent;if(p){var h=p.__unreaderReadyHooks;if(h){var fn=h["${uid}"];if(fn){fn()}}}}catch(e){}};if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",f)}else{f()}})();</script>`
-			// 尾部再挂侧栏手势桥：iframe 内识别横向 pan → 直接函数调用宿主原生抽屉
-			const swipeTag = `<script>${SIDEBAR_SWIPE_BRIDGE_JS}</script>`
 			// Obsidian 的 DOM 增强只装在主窗口 realm。核心 Modal.open() 会把焦点从
 			// <iframe> 下钻到 contentDocument.activeElement，close() 再对该跨 realm
 			// 元素调 instanceOf/hasClass/win；缺这层补丁会在关闭命令面板时抛错，
 			// 令 selectSuggestion() 中断在 onChooseSuggestion() 之前（第一次命令不执行）。
 			// 每个章节 frame 先装兼容垫片，且必须早于 readyTag 触发的接线。
 			const compatTag = `<script>${OBSIDIAN_IFRAME_DOM_COMPAT_JS}</script>`
-			const bridgeTags = compatTag + readyTag + swipeTag
+			const bridgeTags = compatTag + readyTag
 			// 插入位置按格式分流，**网页原样必须插在 head 开头**：
 			//   · 书本模式：作者 CSS 早就被丢光，章节文档里只有我们自己的样式，尾部注入即可；
 			//   · 网页模式：作者 CSS 原样保留，而浏览器规定「样式表会阻塞它之后的解析型脚本」——
@@ -4084,8 +4085,7 @@ export class EngineAdapter {
 			//     「打开一份带远程 CSS 的剪藏」正好是最常见的离线场景，所以这不是理论风险。
 			//     插到 `<head>` 之后、作者样式表之前：脚本立刻执行（只注册 DOMContentLoaded
 			//     监听，不碰 body），接线时机与 CSS 完全解耦；资源加载顺序不受影响。
-			//     两个伴生脚本在 head 阶段同样安全：compat 只打原型补丁，swipe 只挂
-			//     document 级触摸监听（均不依赖 body 存在）。
+			//     compat 只打原型补丁，不依赖 body 存在。
 			const html = this.webLayout
 				? built.html.replace(/<head(?:\s[^>]*)?>/i, m => m + bridgeTags)
 				: built.html.replace(/<\/body>/i, bridgeTags + "</body>")
@@ -4225,6 +4225,7 @@ export class EngineAdapter {
 		const f = this.contFrames.get(i)
 		const w = this.contSectionEls.get(i)
 		if (!f || !w || !f.doc) return
+		f.stopSidebarTouch?.()
 		try { f.ro?.disconnect() } catch { /* ignore */ }
 		f.ro = null
 		for (const id of f.timers) { try { window.clearTimeout(id) } catch { /* ignore */ } }
@@ -4420,7 +4421,15 @@ export class EngineAdapter {
 		// `auto` 只在真的超宽时出现滚动条（浏览器行为）。**不加 `!important`**：
 		// 作者显式声明 `overflow-x:hidden` 是他的选择。
 		base.textContent = `${NOTE_HIDE_CSS}
-html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pan-y;-webkit-text-size-adjust:100%!important;text-size-adjust:100%!important;}body{position:relative;-webkit-touch-callout:none;}.unreader-hl-rect{position:absolute;border-radius:2px;pointer-events:auto;cursor:pointer;z-index:1;mix-blend-mode:multiply;}`
+${SELECTION_FILL_CLEAR_CSS}
+.unreader-selection-outline-layer{position:fixed;inset:0;z-index:20;pointer-events:none;overflow:hidden;contain:layout style paint;}
+.unreader-selection-outline{position:absolute;box-sizing:border-box;border:1.5px dashed var(--ur-selection-accent,var(--interactive-accent,#4c6ef5));border-radius:6px;background:transparent!important;pointer-events:none;}
+html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pan-y;-webkit-text-size-adjust:100%!important;text-size-adjust:100%!important;}body{position:relative;-webkit-touch-callout:none;}.unreader-hl-rect{position:absolute;border-radius:2px;pointer-events:auto;cursor:pointer;z-index:1;mix-blend-mode:multiply;}
+/* 三方插件（UNagent bot）的草稿批注装饰：与 UNagent 自己的 .UNagent-annotation-text
+   同一套视觉（淡强调色底 + 点状下划线），但画在 frame 内 —— 宿主物理上进不来。
+   刻意**不带** mix-blend-mode（那是高亮色块的叠加需求）与 pointer-events（不拦截
+   正文选区：bot 批注仍要能重新划词）。 */
+.unreader-ext-anno-rect{position:absolute;border-radius:3px;pointer-events:none;z-index:1;background-color:color-mix(in srgb,var(--interactive-accent,#6b5bd2) 18%,transparent);border-bottom:1px dotted var(--interactive-accent,#6b5bd2);}`
 		head.appendChild(base)
 		const theme = createEl("style")
 		theme.id = "unreader-theme"
@@ -4450,7 +4459,7 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 		// 必须带上：否则无样式页面里的 `font-family` 会指向一个从未定义的字族，
 		// 用户选的自定义字体在网页模式下静默失效（FontFace 注册是另一条保险）。
 		return `${app.customFontRules ?? ""}
-:where(html){background:canvas;color:canvastext}
+:where(html){--ur-selection-accent:${accent};background:canvas;color:canvastext}
 :where(body){font-family:${app.fontFamily};font-size:${app.fontSize}px;line-height:${app.lineHeight}}
 :where(img,video,canvas){max-width:100%;height:auto}
 :where(a){color:${accent}}
@@ -4671,6 +4680,7 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 		if (!d || !d.body || !cont) return
 		f.wired = true
 		f.doc = d
+		if (isMobileLike()) f.stopSidebarTouch = bindFrameSidebarTouch(f.iframe, d, () => this.webDeviceScale())
 		// 接线成功即既往挂起记录作废：偶发一次挂起不应累积成黑名单
 		this.contHangRetries.delete(idx)
 		if (!this.firstFrameLogged) {
@@ -4803,11 +4813,13 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 		d.addEventListener("pointerup", () => {
 			const sel = d.defaultView?.getSelection?.() ?? null
 			if (sel && !sel.isCollapsed) this.noteSelectionActivity()
+			this.paintSelectionOutline(d)
 			window.setTimeout(() => this.emitSelectionFromFrame(f), 0)
 		})
 		let selDeb = 0
 		d.addEventListener("selectionchange", () => {
 			this.noteSelectionActivity()
+			this.paintSelectionOutline(d)
 			window.clearTimeout(selDeb)
 			selDeb = window.setTimeout(() => this.emitSelectionFromFrame(f), 260)
 		})
@@ -4835,6 +4847,7 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 			else if (key === "Escape") { this.handlers?.onSelection?.({ text: "", cfi: null, rect: new DOMRect() }) }
 		})
 		this.replayHighlightsFor(idx)
+		this.replayExternalAnnotationsFor(idx)
 		this.handlers?.onFrameReady?.(d)
 		// 章节 iframe 获得焦点 → 把键盘焦点收回正文容器（保证翻页键一致）。
 		// **这是「阅读器抢焦点」的第二个写入点**：模态框开着时不许抢回容器，而且
@@ -4869,6 +4882,29 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 			const cfi = this.rangeCFI(d, range)
 			this.handlers?.onSelection?.({ text, cfi, rect })
 		} catch { /* ignore */ }
+	}
+
+	/** 章节 iframe 内的选区框；固定定位层随整章 iframe 一起滚动。 */
+	private paintSelectionOutline(doc: Document): void {
+		let range: Range | null = null;
+		try {
+			const selection = doc.getSelection();
+			if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+				range = selection.getRangeAt(0);
+			}
+		} catch {
+			range = null;
+		}
+		if (!range) {
+			clearSelectionOutline(doc, this);
+			if (this.outlineDoc === doc) this.outlineDoc = null;
+			return;
+		}
+		if (this.outlineDoc && this.outlineDoc !== doc) {
+			clearSelectionOutline(this.outlineDoc, this);
+		}
+		this.outlineDoc = doc;
+		showSelectionOutline(doc, this, range);
 	}
 
 	/** 注释目标判定选择器：目标元素落在这些容器内才算"注释正文"（脚注/尾注/评注）。
@@ -5589,7 +5625,7 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 			} catch { /* ignore */ }
 		}
 		for (const el of stack) {
-			if (el.classList?.contains("unreader-hl-rect")) continue
+			if (el.closest?.(`.unreader-hl-rect, .${COMMENT_MARKER_CLASS}`)) continue
 			const a = el.closest?.("a[href]")
 			if (!a) return null
 			// 只认 `#` 内部链接：非 `#` 的外部链接在**没有**矩形时也让 frame 自己导航
@@ -5950,7 +5986,10 @@ ${darkBase}
 		// 不重绘的话标注仍停在旧位置、与文字脱节（文字样式与标注不同步）。
 		// 等一帧让 reflow 落定再重绘，避免按旧布局取坐标。
 		window.requestAnimationFrame(() => {
-			this.contFrames.forEach((_, idx) => this.refreshHighlightsFor(idx))
+			this.contFrames.forEach((_, idx) => {
+				this.refreshHighlightsFor(idx)
+				this.replayExternalAnnotationsFor(idx)
+			})
 		})
 	}
 
@@ -7065,6 +7104,7 @@ ${darkBase}
 			}
 			if (els.length || styled.length) {
 				this.contHL.set(cfi, { text, color, els, range, styled })
+				this.syncHighlightCommentMarker(cfi, els)
 				for (const elx of els) {
 					elx.addEventListener("click", (ev: MouseEvent) => {
 						ev.stopPropagation()

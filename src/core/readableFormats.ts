@@ -24,11 +24,11 @@
 import type { StrKey } from "./i18n";
 
 /** 一种可被开关的阅读格式。html 一枚同时管 .html 与 .htm（同一阅读通道）。 */
-export type ReadableFormatId = "epub" | "mobi" | "azw3" | "txt" | "html" | "md" | "rss";
+export type ReadableFormatId = "epub" | "mobi" | "azw3" | "txt" | "pdf" | "html" | "md" | "rss";
 
 /** 全部格式（顺序即设置页展示顺序）：四种书 + 本地 HTML + Markdown + RSS。 */
 export const READABLE_FORMAT_IDS: readonly ReadableFormatId[] = [
-	"epub", "mobi", "azw3", "txt", "html", "md", "rss",
+	"epub", "mobi", "azw3", "txt", "pdf", "html", "md", "rss",
 ];
 
 /**
@@ -48,6 +48,7 @@ export const READABLE_FORMATS: readonly ReadableFormatDef[] = [
 	{ id: "mobi", nameKey: "fmtNameMobi", descKey: "fmtDescMobi" },
 	{ id: "azw3", nameKey: "fmtNameAzw3", descKey: "fmtDescAzw3" },
 	{ id: "txt", nameKey: "fmtNameTxt", descKey: "fmtDescTxt" },
+	{ id: "pdf", nameKey: "fmtNamePdf", descKey: "fmtDescPdf" },
 	{ id: "html", nameKey: "fmtNameHtml", descKey: "fmtDescHtml" },
 	{ id: "md", nameKey: "fmtNameMd", descKey: "fmtDescMd" },
 	{ id: "rss", nameKey: "fmtNameRss", descKey: "fmtDescRss" },
