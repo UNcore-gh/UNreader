@@ -1,7 +1,7 @@
 /**
  * UNreader 的界面语言层（中英双语）。
  *
- * 取词方式是**中央字典**（不是 UNagent 那种内联 `t("中","英")`）：1139 条文案
+ * 取词方式是**中央字典**（不是 UNbot 那种内联 `t("中","英")`）：1139 条文案
  * 全部收在这里，好处是
  *  ① 可被 `test:i18n` 完整枚举审计 —— UI 代码里残留裸中文字面量即报红；
  *  ② `readerView.ts`（7471 行）这类大文件不会因为翻译继续膨胀；
@@ -187,7 +187,7 @@ const STRINGS = {
 		secFormatManager: "阅读格式",
 		fmtManagerName: "停用不需要的格式",
 		fmtManagerDesc:
-			"某种格式的阅读功能出问题时，把它关掉即可：该格式不再由 UNreader 打开（双击会落到 Obsidian 的默认处理），也不再出现在书架，避免影响其他格式与插件整体。进度、标注、置顶等数据按路径保存，重新打开后全部还在。改动需要重载插件或重启 Obsidian 后完全生效。",
+			"关闭电子书格式后，书架会隐藏该类书，进度和标注保留。PDF 和 Markdown 只关闭增强功能。HTML 从文件列表打开。",
 		fmtNameEpub: "EPUB 电子书",
 		fmtDescEpub: "可重排的 EPUB 电子书（阅读器主力格式）。关闭后不再注册 .epub 打开方式，书架也不再列出。",
 		fmtNameMobi: "MOBI 电子书",
@@ -217,7 +217,7 @@ const STRINGS = {
 		/* ── AI（经 UNagent 桥）──────────────────────────────── */
 		secAi: "AI",
 		aiBridgeDesc:
-			"AI 能力由 UNagent 提供，本插件只做入口开关。模型与 API key 在 UNagent 中配置。",
+			"AI 能力由 UNbot 提供，本插件只做入口开关。模型与 API key 在 UNbot 中配置。",
 		aiSelTranslateName: "选区翻译",
 		aiSelTranslateDesc:
 			"选中文字后，划词工具条出现翻译入口。译文以卡片形式显示，不改动原文。",
@@ -353,9 +353,9 @@ const STRINGS = {
 
 		/* ── UNagent 桥的三态指引（reason 键由 unagentBridge 拼出）── */
 		guidanceNotInstalled:
-			"未安装或已禁用 UNagent：安装并在其设置中配置模型后，即可使用选区翻译",
-		guidanceNoMethod: "UNagent 版本过旧：请升级 UNagent 后重试",
-		guidanceNotConfigured: "UNagent 尚未配置模型：请打开 UNagent 设置选择模型",
+			"未安装或已禁用 UNbot：安装并在其设置中配置模型后，即可使用选区翻译",
+		guidanceNoMethod: "UNbot 版本过旧：请升级 UNbot 后重试",
+		guidanceNotConfigured: "UNbot 尚未配置模型：请打开 UNbot 设置选择模型",
 
 		/* ── 书架 ─────────────────────────────────────────────── */
 		secFeed: "订阅",
@@ -668,7 +668,7 @@ const STRINGS = {
 		secFormatManager: "Reading formats",
 		fmtManagerName: "Turn off formats you do not need",
 		fmtManagerDesc:
-			"When the reading of a format breaks, turn it off here: UNreader will no longer open that format (double-clicking falls back to Obsidian's default handling) and it disappears from the bookshelf, so one broken format cannot take down the rest. Progress, highlights and pins are stored by path and all come back when you turn it on again. Changes take full effect after reloading the plugin or restarting Obsidian.",
+			"Disabled books are hidden. Progress and annotations stay. PDF and Markdown keep their native viewers. Open HTML from Files.",
 		fmtNameEpub: "EPUB books",
 		fmtDescEpub: "Reflowable EPUB books (the reader's main format). When off, .epub is no longer registered for opening and the bookshelf stops listing it.",
 		fmtNameMobi: "MOBI books",
@@ -698,7 +698,7 @@ const STRINGS = {
 		/* ── AI (bridged from UNagent) ─────────────────────────── */
 		secAi: "AI",
 		aiBridgeDesc:
-			"AI features are provided by UNagent; this plugin only controls where their entry points show up. Model and API key live in UNagent.",
+			"AI features are provided by UNbot; this plugin only controls where their entry points show up. Model and API key live in UNbot.",
 		aiSelTranslateName: "Selection translation",
 		aiSelTranslateDesc:
 			"A translate entry appears in the selection toolbar after you select text. The translation is shown as a card and never rewrites the original.",
@@ -846,10 +846,10 @@ const STRINGS = {
 
 		/* ── UNagent bridge guidance (reason key is assembled by unagentBridge) ── */
 		guidanceNotInstalled:
-			"UNagent is not installed or is disabled: install it and configure a model in its settings, then selection translation becomes available",
-		guidanceNoMethod: "UNagent is too old: upgrade UNagent and try again",
+			"UNbot is not installed or is disabled: install it and configure a model in its settings, then selection translation becomes available",
+		guidanceNoMethod: "UNbot is too old: upgrade UNbot and try again",
 		guidanceNotConfigured:
-			"UNagent has no model configured yet: open UNagent's settings and pick a model",
+			"UNbot has no model configured yet: open UNbot's settings and pick a model",
 
 		/* ── Bookshelf ────────────────────────────────────────── */
 		secFeed: "Feeds",

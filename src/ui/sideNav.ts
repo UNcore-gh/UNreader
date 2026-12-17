@@ -27,6 +27,11 @@ export class SideNav {
 	/** 当前设备是否有 hover 能力（构造时读一次）。触屏走「短横 = 激活 + 划动预览」，
 	 *  hover 设备走「短横 = 悬停预览 / 点击直接跳转」。 */
 	private hoverable = false;
+	/** 最近一次 pointer 输入的真实类型。iPad 外接鼠标/触控板时，系统的 primary
+	 *  pointer 仍是手指（`matchMedia("(hover: hover)")` 为 false），但鼠标悬停与
+	 *  点击会照常派发 `pointerType === "mouse"`。悬停开面板、短横点击语义都必须
+	 *  按这个真实输入判断，不能只信构造时那一次设备能力探测。 */
+	private lastPointerType: string | null = null;
 	/** 触屏正在划动短横轨（pointerdown→pointerup 之间） */
 	private touchScrub = false;
 	private panelEl: HTMLElement | null = null;
@@ -86,19 +91,25 @@ export class SideNav {
 			cls: "unreader-nav-nodes",
 			attr: { "data-ignore-swipe": "true" },
 		});
-		// 仅 hover 能力设备用悬停开/关面板：触屏合成 mouseenter/mouseleave 会在
-		// pointerdown 打开后立即触发 mouseleave 关掉，改用「点一下开 / 点外面关」。
-		// 同一个能力位还决定**短横是不是跳转按钮**，见 tapNode 的注释。
+		// 悬停开/关面板按 **pointerType** 判断，而不是只看 `(hover: hover)`：
+		// iPad 外接鼠标/触控板时媒体查询仍可能报「无 hover」，但鼠标会正常派发
+		// `pointerenter/leave`（pointerType=mouse）。触屏合成的 enter/leave 带
+		// pointerType=touch，在这里被忽略 —— 手指仍走「点一下开 / 点外面关」，
+		// 不会出现面板刚打开就被合成 mouseleave 关掉的问题。
 		try { this.hoverable = window.matchMedia?.("(hover: hover)")?.matches ?? false; } catch { this.hoverable = false; }
-		if (this.hoverable) {
-			this.nodesEl.addEventListener("mouseenter", () => {
-				if (!this.railVisible) return;
-				this.openPanel();
-			});
-			this.nodesEl.addEventListener("mouseleave", () => this.setPanel(false));
-		}
+		this.nodesEl.addEventListener("pointerenter", e => {
+			this.lastPointerType = e.pointerType;
+			if (e.pointerType !== "mouse") return;
+			if (!this.railVisible) return;
+			this.openPanel();
+		});
+		this.nodesEl.addEventListener("pointerleave", e => {
+			if (e.pointerType !== "mouse") return;
+			this.setPanel(false);
+		});
 		this.nodesEl.addEventListener("contextmenu", e => e.preventDefault());
 		this.nodesEl.addEventListener("pointerdown", e => {
+			this.lastPointerType = e.pointerType;
 			if (e.pointerType !== "touch") return;
 			const target = e.target as HTMLElement;
 			if (target.closest(".unreader-nav-panel")) return;
@@ -549,7 +560,12 @@ export class SideNav {
 	 *  触屏上短横与面板行只隔十几像素、又没有 hover 做二次确认，点一下就换章太容易
 	 *  误触（用户 2026-09-13 报点）；触屏的跳转入口唯一 —— 点面板里的行。 */
 	private tapNode(index: number): void {
-		if (!this.hoverable) {
+		// 真实鼠标点击（含 iPad 外接鼠标）才直接跳转；手指/触控笔仍是只预览。
+		// 没有 pointerdown 的情形（程序化 click）退回构造时的设备能力判断。
+		const mouseClick = this.lastPointerType
+			? this.lastPointerType === "mouse"
+			: this.hoverable;
+		if (!mouseClick) {
 			this.preview(index);
 			return;
 		}
@@ -607,7 +623,6 @@ export class SideNav {
 
 	private openPanel(): void {
 		if (this.buttonPinned) return;
-		if (window.matchMedia("(hover: none)").matches) return;
 		// 悬停触发：面板带到轨道旁 —— 若当前锚在按钮侧（actions）则原地换锚
 		// （setPanel 对已开面板会 early-return，必须在这里处理换锚）
 		if (this.open && this.panelAnchor === "actions") {

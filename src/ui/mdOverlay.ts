@@ -308,7 +308,6 @@ export class MdOverlaySession {
 	 *  不做整轮设置重放与进度重算 —— 换文件的滚动复位由官方视图负责。 */
 	refreshToolbar(): void {
 		this.selection?.hide();
-		this.selection?.refreshHighlightComments();
 		this.syncToolbarButtons();
 	}
 
@@ -408,7 +407,6 @@ export class MdOverlaySession {
 			aiTools: () => this.aiPanel?.selectionToolEntries() ?? [],
 			runAiTool: (id, text) => this.aiPanel?.runToolById(id, text),
 			holdScroll: () => this.holdScrollPosition(),
-			openAnnotation: anchor => this.openAnnotationPanel(anchor),
 		});
 		this.selection.attach();
 		// 划词控制器此刻才建好：把自定义按钮首帧同步进去（侧栏槽在 buildToolbarButtons
@@ -501,7 +499,6 @@ export class MdOverlaySession {
 	/** 外部 / 兜底通道（vault.process）改了当前文件，metadataCache.changed 到达：
 	 *  重建目录，并在标注页开着时按最新源码重算。 */
 	onFileExternallyChanged(): void {
-		this.selection?.refreshHighlightComments();
 		this.rebuildTocDebounced();
 		void this.refreshAnnotationList();
 	}
@@ -1518,11 +1515,6 @@ export class MdOverlaySession {
 		this.syncToolbarButtons();
 	}
 
-	private openAnnotationPanel(anchor: string): void {
-		const context = this.getNativeSidebarContext();
-		if (!context) return;
-		void this.plugin.openAnnotationInNativeSidebar(context.key, anchor);
-	}
 
 	syncNativeSidebarToolbarButtons(): void { this.syncToolbarButtons(); }
 
@@ -1952,7 +1944,6 @@ export class MdOverlaySession {
 		if (!this.host || typeof ResizeObserver === "undefined") return;
 		if (!this.ro) {
 			this.ro = new ResizeObserver(() => {
-				this.selection?.positionHighlightComments();
 			// 内容尺寸变化时滚动层可能换人（挂载那一拍 preview 未渲染，渲染完成后
 			// 可滚性出现），顺带重探；DOM 模式下目录若还空着，补一次重建（渲染完成
 			// 不派发 metadataCache 事件；sections / lines 模式的目录不依赖渲染，

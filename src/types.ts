@@ -514,10 +514,8 @@ export interface CustomButton {
 }
 
 export interface AiSettings {
-	/** 默认使用 UNagent 正文快速输入框显示回答。 */
+	/** 默认使用 UNbot 正文快速输入框显示回答。 */
 	quickComposer?: boolean
-	/** 默认沿用当前会话；可选择每次新建。 */
-	newConversation?: boolean
 	/** 工具已完成一次性模板迁移；删除后不自动补回。 */
 	toolsInitialized?: boolean
 	/** 选区工具条上的「翻译」按钮。**默认开**；读法写 `!== false` 兼容老数据。 */

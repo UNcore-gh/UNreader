@@ -20,6 +20,8 @@ export class PresetStore {
 	/** id → 预设（内存缓存，启动时从库内加载） */
 	private cache = new Map<string, AppearancePreset & { dir: string }>()
 	/** 每个预设独立的写盘去抖 timer */
+	private pending = new Map<string, Promise<void>>()
+	private failedWrites = new Set<string>()
 	private writeTimers = new Map<string, number>()
 	/** 旧数据迁移进行中标记：避免迁移写入与后续写回竞争 */
 	private ready = false
@@ -125,11 +127,11 @@ export class PresetStore {
 			return
 		}
 		for (const [id, p] of found) {
-			if (!this.writeTimers.has(id)) this.cache.set(id, p)
+			if (!this.writeTimers.has(id) && !this.pending.has(id) && !this.failedWrites.has(id)) this.cache.set(id, p)
 		}
 		// 他端已删除（磁盘上不存在）且本机无未写盘更新的预设同步移除
 		for (const id of [...this.cache.keys()]) {
-			if (!found.has(id) && !this.writeTimers.has(id)) this.cache.delete(id)
+			if (!found.has(id) && !this.writeTimers.has(id) && !this.pending.has(id) && !this.failedWrites.has(id)) this.cache.delete(id)
 		}
 	}
 
@@ -198,6 +200,8 @@ export class PresetStore {
 	async remove(id: string): Promise<void> {
 		const preset = this.cache.get(id)
 		if (!preset) return
+		await this.pending.get(id)?.catch(() => undefined)
+		this.failedWrites.delete(id)
 		this.cache.delete(id)
 		const t = this.writeTimers.get(id)
 		if (t) {
@@ -283,7 +287,30 @@ export class PresetStore {
 		}
 	}
 
-	private async writeNow(preset: AppearancePreset & { dir: string }): Promise<void> {
+	private writeNow(entry: AppearancePreset & { dir: string }): Promise<void> {
+		const { id } = entry
+		const write = (this.pending.get(id) ?? Promise.resolve()).catch(() => undefined)
+			.then(() => this.writePreset(entry))
+		this.pending.set(id, write)
+		const finish = (ok: boolean): void => {
+			if (this.pending.get(id) !== write) return
+			this.pending.delete(id)
+			if (ok) this.failedWrites.delete(id)
+			else this.failedWrites.add(id)
+		}
+		void write.then(() => finish(true), () => finish(false))
+		return write
+	}
+
+	async flushOrThrow(): Promise<void> {
+		await Promise.allSettled([...this.pending.values()])
+		await this.flush()
+		if (this.failedWrites.size || this.pending.size || this.writeTimers.size) {
+			throw new Error("外观预设尚未写入，请稍后重试")
+		}
+	}
+
+	private async writePreset(preset: AppearancePreset & { dir: string }): Promise<void> {
 		const payload: PresetFile = {
 			id: preset.id,
 			name: preset.name,
@@ -307,7 +334,7 @@ export class PresetStore {
 	}
 
 	async flush(): Promise<void> {
-		const ids = [...this.writeTimers.keys()]
+		const ids = [...new Set([...this.writeTimers.keys(), ...this.failedWrites])]
 		for (const id of ids) {
 			const t = this.writeTimers.get(id)
 			if (t) {
@@ -342,6 +369,7 @@ export class PresetStore {
 			await this.vault.adapter.write(path, text)
 		} catch (e) {
 			console.warn("[UNreader] 写入文件失败", path, e)
+			throw e
 		}
 	}
 
@@ -351,6 +379,7 @@ export class PresetStore {
 			await this.vault.adapter.writeBinary(path, buf)
 		} catch (e) {
 			console.warn("[UNreader] 写入图片失败", path, e)
+			throw e
 		}
 	}
 

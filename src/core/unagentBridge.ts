@@ -25,7 +25,7 @@ export function unagentGuidance(reason: UnagentUnavailableReason): string {
 
 interface UnagentPluginShape {
 	getAI?: (...args: unknown[]) => unknown
-	runReaderAiTask?: (request: { text: string; quickComposer: boolean; newConversation: boolean; signal?: AbortSignal }) => Promise<void>
+	runReaderAiTask?: (request: { text: string; quickComposer: boolean; newConversation: false; signal?: AbortSignal }) => Promise<void>
 }
 
 let selectionHandoffInFlight = false;
@@ -47,9 +47,9 @@ export function unagentSelectionHandoffGuidance(host: unknown): string {
 	if (typeof plugin.runReaderAiTask === "function") return "";
 	if (typeof plugin.getAI !== "function") return unagentGuidance("no-method");
 	if (detectUnagent(host).available) {
-		return "当前 UNagent 的旧版 AI 接口可用于全文工具，但选区交接接口不可用。请更新 UNagent 后重试选区功能。";
+		return "全文工具仍可用。请更新 UNbot 后再处理选中文字。";
 	}
-	return "当前 UNagent 缺少选区交接接口。请更新 UNagent；全文工具还需要在 UNagent 中配置可用模型。";
+	return "请更新 UNbot 并选择模型。";
 }
 
 /** 检测 UNagent 与可用模型。host 必传（生产调用方传 `this.app`，探针喂 fake）——
@@ -98,8 +98,8 @@ export function translateViaUnagent(
 	return api.complete(request);
 }
 
-/** 将冻结原文交给 UNagent；输出位置和会话由用户选择。 */
-export async function openUnagentSelectionChat(host: unknown, instruction: string, text: string, options?: { quickComposer?: boolean; newConversation?: boolean; signal?: AbortSignal }): Promise<boolean> {
+/** 只选择回答位置，旧设置也不能让 UNbot 新开对话。 */
+export async function openUnagentSelectionChat(host: unknown, instruction: string, text: string, options?: { quickComposer?: boolean; signal?: AbortSignal }): Promise<boolean> {
 	const plugin = getUnagentPlugin(host);
 	if (!plugin) throw new Error(unagentGuidance("not-installed"));
 	if (typeof plugin.runReaderAiTask !== "function") throw new Error(unagentSelectionHandoffGuidance(host));
@@ -110,9 +110,9 @@ export async function openUnagentSelectionChat(host: unknown, instruction: strin
 	selectionHandoffInFlight = true;
 	try {
 		await plugin.runReaderAiTask({
-			text: `${instruction}\n\n以下是我在 UNreader 中选中的原文，请将其作为待处理材料：\n\n${text}`,
+			text: `${instruction}\n\n【UNreader 原文】\n${text}`,
 			quickComposer: options?.quickComposer !== false,
-			newConversation: options?.newConversation === true,
+			newConversation: false,
 			signal: options?.signal,
 		});
 		return true;

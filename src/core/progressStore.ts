@@ -73,6 +73,7 @@ export class ProgressStore {
 	/** 当前路径 → 稳定书籍 ID。没有绑定的旧书仍按路径工作。 */
 	private pathToId = new Map<string, string>()
 	/** 每本书独立的写盘 timer（去抖写 + 读失败重试共用） */
+	private failedWrites = new Set<string>()
 	private writeTimers = new Map<string, number>()
 	/** 每本书串行化写盘：避免 saveNow / 去抖 / 重试并发时后发先至。 */
 	private writeChains = new Map<string, Promise<void>>()
@@ -440,9 +441,17 @@ export class ProgressStore {
 			bookPath,
 			window.setTimeout(() => {
 				this.writeTimers.delete(bookPath)
-				void this.writeNow(bookPath)
+				void this.enqueueWrite(bookPath)
 			}, delay),
 		)
+	}
+
+	async flushOrThrow(): Promise<void> {
+		const targets = new Set([...this.failedWrites, ...this.writeTimers.keys(), ...this.writeChains.keys()])
+		await Promise.all([...targets].map(path => this.flush(path)))
+		if (this.failedWrites.size || this.writeTimers.size || this.writeChains.size) {
+			throw new Error("阅读进度尚未写入，请稍后重试")
+		}
 	}
 
 	async flush(bookPath?: string): Promise<void> {
@@ -469,6 +478,7 @@ export class ProgressStore {
 	private async writeNow(bookPath: string): Promise<void> {
 		const id = this.pathToId.get(bookPath);
 		const pos = (id ? this.idCache.get(id) : undefined) ?? this.cache.get(bookPath)
+		this.failedWrites.delete(bookPath)
 		if (!pos) return
 		const payload: ProgressFile = {
 			version: id ? 2 : 1,
@@ -497,6 +507,7 @@ export class ProgressStore {
 				// 记录**，而它往往比我们手里的更靠后（用户在上一个设备上读得更远）→
 				// 进度归零观感。所以先问一句 exists：在 → 跳过本次写入并重试。
 				if (await this.fileExists(filePath)) {
+					this.failedWrites.add(bookPath)
 					existed = true
 					const tries = this.writeRetries.get(bookPath) ?? 0
 					if (tries < WRITE_RETRY_MAX) {
@@ -533,6 +544,7 @@ export class ProgressStore {
 			debugInfo("[progress] write", bookPath, payload.anchor.slice(0, 24), payload.fraction.toFixed(3),
 				existed ? "overwrite" : "create")
 		} catch (e) {
+			this.failedWrites.add(bookPath)
 			console.warn("[UNreader] 写入进度文件失败", filePath, e)
 		}
 	}

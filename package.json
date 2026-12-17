@@ -1,6 +1,6 @@
 {
   "name": "unreader",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "description": "UNreader - A beautiful local-first reader. EPUB first, plus MOBI/AZW3, TXT, HTML and RSS feeds.",
   "main": "main.js",
   "type": "module",
@@ -68,6 +68,7 @@
     "test:library-migration": "node test/run-library-migration.mjs",
     "test:resource-store": "node test/run-resource-store.mjs",
     "test:settings": "node test/run-settings.mjs",
+    "test:settings-layout": "node test/run-settings-layout.mjs",
     "test:native-sidebar": "esbuild test/native-sidebar-probe.ts --bundle --outfile=test/native-sidebar-bundle.js --format=esm --target=es2022 --log-level=warning && esbuild test/native-sidebar-ui-probe.ts --bundle --outfile=test/native-sidebar-ui-bundle.js --format=esm --target=es2022 --alias:obsidian=./test/obsidian-stub-anno.mjs --external:./pdf.js --log-level=warning && node test/run-native-sidebar.mjs && node test/run-native-sidebar-appearance.mjs",
     "test:progress-durability": "node test/run-progress-durability.mjs",
     "test:exclusions": "node test/run-exclusions.mjs",
@@ -102,7 +103,6 @@
     "test:font-ref-repair": "node test/run-font-ref-repair.mjs",
     "test:persist-layout": "esbuild test/persist-layout-probe.ts --bundle --outfile=test/persist-layout-bundle.js --format=iife --global-name=PersistLayoutProbe --target=es2022 --alias:obsidian=./test/obsidian-stub-startup.mjs --external:./pdf.js --log-level=warning && node test/run-persist-layout.mjs",
     "test:md-selection": "node test/run-md-selection.mjs",
-    "test:selection-outline": "node test/run-selection-outline.mjs",
     "test:selbar-fit": "esbuild test/selbar-fit-probe.ts --bundle --outfile=test/selbar-fit-bundle.js --format=esm --target=es2022 --alias:obsidian=./test/obsidian-stub-anno.mjs --external:./pdf.js --log-level=warning && node test/run-selbar-fit.mjs",
     "test:selection-rail": "node test/run-selection-rail.mjs",
     "test:highlight-font": "node test/run-highlight-font.mjs",

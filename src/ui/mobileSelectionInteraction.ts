@@ -20,6 +20,7 @@ interface Options {
  enabled(): boolean;
  tools(target: Node): boolean;
  ended(): void;
+ dismissOnTap?(): boolean;
  refreshed?(doc: Document): void;
  onDragVisibilityChange(active: boolean): void;
 }
@@ -124,7 +125,7 @@ export class MobileSelectionInteractionController {
    if (!node || !this.valid()) return;
    const p = point(x, y);
    if (this.options.tools(node) || isReaderChrome(node)) { this.setDragging(false); this.first = null; this.gesture = null; this.consumeUntil = 0; return; }
-   if (!surface.body()?.contains(node)) { this.end(); return; }
+   if (!surface.body()?.contains(node)) { this.end(this.options.dismissOnTap?.() === true); return; }
    this.clearNativeHandleTimer();
    this.gesture = { ...p, at: performance.now(), invalid: count !== 1, changed: false };
    this.setDragging(true);
@@ -150,12 +151,12 @@ export class MobileSelectionInteractionController {
    if (cancel || g.invalid || g.changed || now - g.at > 300 || !this.valid()) {
     this.first = null;
     // 已确认松手、期间端点未改变时，滚动造成的临时塌陷也不应丢掉原选区。
-    if (g.invalid && !g.changed) this.restore();
+    if (g.invalid && !g.changed && !this.options.dismissOnTap?.()) this.restore();
     return;
    }
    // 先在 capture 消费随后的 click，早于引擎的链接/标注/翻页处理。
    this.consumeUntil = now + 700; this.consumedDoc = doc; this.consumedPoint = { x: g.x, y: g.y };
-   if (this.first && now - this.first.at <= 800 && Math.hypot(g.x - this.first.x, g.y - this.first.y) <= 32) {
+   if (this.options.dismissOnTap?.() || (this.first && now - this.first.at <= 800 && Math.hypot(g.x - this.first.x, g.y - this.first.y) <= 32)) {
     this.end(true);
     this.consumeUntil = now + 700; this.consumedDoc = doc; this.consumedPoint = { x: g.x, y: g.y };
    } else { this.first = { x: g.x, y: g.y, at: now }; this.restore(); }
@@ -179,7 +180,9 @@ export class MobileSelectionInteractionController {
     || (!pointerType && capabilities == null && e.detail > 0);
    const p = point(e.clientX, e.clientY);
    if (touch && this.options.enabled() && doc === this.consumedDoc && this.consumedPoint && Math.hypot(p.x - this.consumedPoint.x, p.y - this.consumedPoint.y) <= 12 && performance.now() <= this.consumeUntil && !this.options.tools(e.target as Node)) {
-    this.consumeUntil = 0; e.preventDefault(); e.stopImmediatePropagation(); this.restore();
+    this.consumeUntil = 0; e.preventDefault(); e.stopImmediatePropagation();
+    if (this.options.dismissOnTap?.()) this.end(true);
+    else this.restore();
    }
   };
   const change = () => this.observe(doc);

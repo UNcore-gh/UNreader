@@ -1,4 +1,3 @@
-import { addHighlightCommentMarker } from "../core/highlightCommentMarker";
 import { Notice, Platform, type TFile, type WorkspaceLeaf } from "obsidian";
 import type UNreaderPlugin from "../main";
 import type { AnnotationFileData, StoredHighlight } from "../core/annotationStore";
@@ -19,7 +18,6 @@ import { ReaderSearchPanel, searchExcerpt, type ReaderSearchEvent, type ReaderSe
 import type { NativeSidebarContext } from "./sidePanels";
 import { NativeChromeGate } from "./nativeChromeGate";
 import { hasCoreModal } from "../core/modalFocusGate";
-import { clearSelectionOutline, showSelectionOutline } from "./selectionOutline";
 
 const EMPTY = (): AnnotationFileData => ({ highlights: [], bookmarks: [] });
 const EMBED = ".pdf-embed[src]";
@@ -98,7 +96,7 @@ async function cropRenderedCanvas(source: HTMLCanvasElement | null, rect: PdfSho
 	return blob ? blob.arrayBuffer() : null;
 }
 
-function paint(root: HTMLElement, data: AnnotationFileData, version: string, openAnnotation: (anchor: string) => void): void {
+function paint(root: HTMLElement, data: AnnotationFileData, version: string): void {
 	clearPaint(root);
 	if (!root.getBoundingClientRect().width) return;
 	// 两套页表：文字高亮必须落在**有文字层**的页上（扫描件没有），截图则任何页都能贴。
@@ -126,17 +124,6 @@ function paint(root: HTMLElement, data: AnnotationFileData, version: string, ope
 		return sx && sy ? { sx, sy, origin } : null;
 	};
 	for (const item of data.highlights) {
-		const comment = item.comment?.trim();
-		const itemIndex = data.highlights.indexOf(item) + 1;
-		const markComment = (box: HTMLElement): void => {
-			if (comment) addHighlightCommentMarker(box, {
-				comment,
-				quote: item.text,
-				annotationId: item.id,
-				index: itemIndex,
-				onActivate: () => openAnnotation(item.anchor),
-			});
-		};
 		const shot = parsePdfShotAnchor(item.anchor);
 		if (shot) {
 			if (shot.version !== version) continue;
@@ -155,7 +142,6 @@ function paint(root: HTMLElement, data: AnnotationFileData, version: string, ope
 			const tint = highlightColorOf(item.color);
 			box.style.borderColor = tint.replace(/[\d.]+\)$/, "1)");
 			box.setAttribute("title", "截图标注：点击查看或批注");
-			markComment(box);
 			continue;
 		}
 		const anchor = parsePdfAnchor(item.anchor);
@@ -167,8 +153,6 @@ function paint(root: HTMLElement, data: AnnotationFileData, version: string, ope
 		const geometry = scaleOf(page);
 		if (!geometry) continue;
 		const { sx, sy, origin } = geometry;
-		let firstLine: DOMRect | undefined;
-		let markerBox: HTMLElement | undefined;
 		for (const rect of range.getClientRects()) {
 			if (rect.width < 1 || rect.height < 1) continue;
 			const box = layerFor(page).createDiv({ cls: "unreader-pdf-highlight", attr: { "data-highlight": String(item.id) } });
@@ -177,12 +161,7 @@ function paint(root: HTMLElement, data: AnnotationFileData, version: string, ope
 			box.style.width = `${rect.width / sx}px`;
 			box.style.height = `${rect.height / sy}px`;
 			box.style.background = highlightColorOf(item.color);
-			if (!firstLine || (rect.top < firstLine.bottom && rect.bottom > firstLine.top && rect.right > firstLine.right)) {
-				firstLine = rect;
-				markerBox = box;
-			}
 		}
-		if (markerBox) markComment(markerBox);
 	}
 }
 
@@ -290,7 +269,9 @@ export class PdfReading {
 	}
 
 	settingsChanged(): void {
-		for (const view of this.views.values()) view.applySettings();
+		for (const [leaf, view] of this.views) {
+			if (view.host.isConnected && pdfChild(leaf) === view.child && view.child.pdfViewer === view.viewer) view.applySettings();
+		}
 		this.schedule();
 	}
 
@@ -548,7 +529,6 @@ class PdfEmbed {
 				this.root,
 				this.data,
 				this.book.version,
-				anchor => void this.owner.plugin.openAnnotationInNativeSidebar(`book:${this.file.path}`, anchor),
 			);
 		});
 	}
@@ -619,7 +599,6 @@ class PdfTab {
 	private activeImmersion = false;
 	private releaseHistory: (() => void) | null = null;
 	private readonly scrollTarget: HTMLElement;
-	private readonly selectionOutlineOwner = {};
 	private chromeHidden = false;
 	private chromeRevealed = false;
 	private immersionRevealed = false;
@@ -788,18 +767,15 @@ class PdfTab {
 		};
 		const { signal } = this.abort;
 		this.host.ownerDocument.addEventListener("selectionchange", () => {
-			this.paintSelectionOutline();
 			this.queueSelection();
 		}, { signal });
 		this.host.ownerDocument.addEventListener("pointerup", () => {
 			if (!this.pointerBusy) return;
 			this.pointerBusy = false;
-			this.paintSelectionOutline();
 			this.queueSelection();
 		}, { signal });
 		this.host.ownerDocument.addEventListener("pointercancel", () => {
 			this.pointerBusy = false;
-			this.paintSelectionOutline();
 			this.queueSelection();
 		}, { signal });
 		// 截图框选：必须挂在 **document 捕获阶段**。页面自己（pdf.js 文本层）的 pointerdown
@@ -816,7 +792,6 @@ class PdfTab {
 		this.scrollTarget.addEventListener("click", event => this.onClick(event), { signal });
 		// 原生 pdf.js 的内层容器滚动；捕获阶段也能收到后来挂载的滚动容器事件。
 		this.scrollTarget.addEventListener("scroll", () => {
-			this.paintSelectionOutline();
 			this.queueProgress();
 		}, { signal, capture: true, passive: true });
 		this.host.ownerDocument.addEventListener("keydown", event => {
@@ -1237,13 +1212,6 @@ class PdfTab {
 		this.rail.sync();
 	}
 
-	private openAnnotationPanel(anchor: string): void {
-		const context = this.getNativeSidebarContext();
-		this.owner.plugin.updateNativeSidebarContext(context, this.leaf);
-		void this.owner.plugin.openAnnotationInNativeSidebar(context.key, anchor)
-			.catch(error => report(error, "无法打开 PDF 标注侧栏。"));
-		this.rail.sync();
-	}
 
 	private isStale(anchor: string): boolean {
 		// 文字划选与框选截图共用同一套版本判定：PDF 文件变了，旧位置就都不可信。
@@ -1260,7 +1228,6 @@ class PdfTab {
 					this.scrollTarget,
 					this.data,
 					this.book.version,
-					anchor => this.openAnnotationPanel(anchor),
 				);
 			}
 		});
@@ -1399,26 +1366,6 @@ class PdfTab {
 		this.selectionTimer = window.setTimeout(() => this.captureSelection(), Platform.isMobile ? 240 : 40);
 	}
 
-	/** PDF 文字层沿用同一个选区描边；只接管当前 PDF 页内的 Range。 */
-	private paintSelectionOutline = (): void => {
-		const doc = this.host.ownerDocument;
-		let range: Range | null = null;
-		try {
-			const selection = doc.getSelection();
-			if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
-				range = selection.getRangeAt(0);
-			}
-		} catch {
-			range = null;
-		}
-		const element = range?.startContainer.parentElement?.closest<HTMLElement>(PDF_PAGE);
-		if (!range || !element || !this.scrollTarget.contains(element) || !element.contains(range.endContainer)) {
-			clearSelectionOutline(doc, this.selectionOutlineOwner);
-			return;
-		}
-		showSelectionOutline(doc, this.selectionOutlineOwner, range, this.chrome);
-	};
-
 	private captureSelection(): void {
 		if (!this.book || this.toolbar.isCommentOpen || this.shotMode || !this.owner.enabled()) return;
 		const doc = this.host.ownerDocument;
@@ -1426,7 +1373,6 @@ class PdfTab {
 		const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
 		const element = range?.startContainer.parentElement?.closest<HTMLElement>(PDF_PAGE);
 		if (!element || !this.scrollTarget.contains(element) || !range || range.collapsed || !element.contains(range.endContainer)) {
-			clearSelectionOutline(doc, this.selectionOutlineOwner);
 			if (this.captured && !Platform.isMobile) this.toolbar.hide();
 			return;
 		}
@@ -1473,7 +1419,6 @@ class PdfTab {
 		this.toolbar.hide();
 		this.popover.hide();
 		this.host.ownerDocument.getSelection()?.removeAllRanges();
-		clearSelectionOutline(this.host.ownerDocument, this.selectionOutlineOwner);
 		new Notice("拖动框选要截取的区域；再点一次这枚按钮即可退出。", 3500);
 	}
 
@@ -2045,7 +1990,6 @@ class PdfTab {
 		this.exitShotMode();
 		this.toolbar.hide();
 		this.popover.hide();
-		clearSelectionOutline(this.host.ownerDocument, this.selectionOutlineOwner);
 		this.search.dispose();
 		this.display.dispose();
 		this.nav.destroy();

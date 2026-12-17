@@ -44,6 +44,21 @@ const autoDeploy = {
 	},
 };
 
+// 连续阅读只借用 foliate 的书籍接口，分页器可能从未创建内部页面。
+// 空页销毁会在注销深浅主题监听之前抛错，导致关书后整本书仍被窗口持有。
+// 仅在构建时保护这一处调用，保留 vendor 原件。升级依赖时重新检查上下文。
+const paginatorCleanup = {
+	name: "unreader-paginator-cleanup",
+	setup(build) {
+		build.onLoad({ filter: /[\\/]vendor[\\/]foliate-js[\\/]paginator\.js$/ }, ({ path }) => {
+			const source = readFileSync(path, "utf8");
+			const guard = /(this\.#observer\.unobserve\(this\)\s+this\.#view)\.destroy\(\)/;
+			if (!guard.test(source)) throw new Error("请复核分页器的空页面释放逻辑");
+			return { contents: source.replace(guard, "$1?.destroy()"), loader: "js" };
+		});
+	},
+};
+
 const context = await esbuild.context({
 	banner: { js: banner },
 	entryPoints: ["src/main.ts"],
@@ -76,7 +91,7 @@ const context = await esbuild.context({
 	outfile: "main.js",
 	minify: prod,
 	// 生产构建不自动写 vault：`npm run release`/CI 不应有本机副作用，部署走 `npm run deploy`。
-	plugins: prod ? [] : [autoDeploy],
+	plugins: prod ? [paginatorCleanup] : [paginatorCleanup, autoDeploy],
 });
 
 /**

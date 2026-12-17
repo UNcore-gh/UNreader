@@ -62,7 +62,11 @@ export function planLegacyDataFolderNesting(app: App, folder: string | null | un
 		if (slash <= 0) continue;
 		if (!(DATA_SUBFOLDERS as readonly string[]).includes(rest.slice(0, slash))) continue;
 		const destination = `${to}/${DATA_DIR_NAME}/${rest}`;
-		if (destination === file.path || seen.has(destination)) continue;
+		if (destination === file.path) continue;
+		if (seen.has(destination)) {
+			plan.collisions.push(destination);
+			continue;
+		}
 		seen.add(destination);
 		plan.moves.push({ from: file.path, to: destination });
 		if (app.vault.getAbstractFileByPath(destination)) plan.collisions.push(destination);
@@ -223,7 +227,11 @@ export function planDataFolderMigration(app: App, from: string | null, to: strin
 		if (slash <= 0) continue;
 		if (!(DATA_SUBFOLDERS as readonly string[]).includes(rel.slice(0, slash))) continue;
 		const destination = `${toRoot}/${DATA_DIR_NAME}/${rel}`;
-		if (destination === file.path || seen.has(destination)) continue;
+		if (destination === file.path) continue;
+		if (seen.has(destination)) {
+			plan.collisions.push(destination);
+			continue;
+		}
 		seen.add(destination);
 		plan.moves.push({ from: file.path, to: destination });
 		if (app.vault.getAbstractFileByPath(destination)) plan.collisions.push(destination);
@@ -306,7 +314,22 @@ async function removeEmptyFolders(app: App, root: string, deleteRoot = true): Pr
 }
 
 /** 执行已经预检过的数据迁移。任一文件移动失败都会逆序回滚已移动部分。 */
-export async function migrateDataFolder(app: App, plan: LibraryMigrationPlan): Promise<LibraryMigrationResult> {
+export async function verifyMigrationIndex(app: App, plan: LibraryMigrationPlan): Promise<void> {
+	const { adapter } = app.vault;
+	const indexed = new Set(plan.moves.map(move => move.from));
+	const visit = async (dir: string): Promise<void> => {
+		const list = await adapter.list(dir);
+		if (list.files.some(path => !indexed.has(path))) throw new Error("数据文件列表尚未同步，请稍后重试");
+		for (const child of list.folders) await visit(child);
+	};
+	for (const name of DATA_SUBFOLDERS) {
+		for (const dir of [plan.from + "/" + name, plan.from + "/" + DATA_DIR_NAME + "/" + name]) {
+			if (await adapter.exists(dir)) await visit(dir);
+		}
+	}
+}
+
+export async function migrateDataFolder(app: App, plan: LibraryMigrationPlan, commit?: () => Promise<void>): Promise<LibraryMigrationResult> {
 	const result: LibraryMigrationResult = { plan, moved: [], removedEmpty: [], rollbackFailures: [] };
 	if (plan.collisions.length) {
 		result.error = `目标位置已有 ${plan.collisions.length} 个同名文件`;
@@ -328,6 +351,12 @@ export async function migrateDataFolder(app: App, plan: LibraryMigrationPlan): P
 			await app.vault.rename(source, move.to);
 			result.moved.push(move);
 		}
+		for (const move of result.moved) {
+			if (!(app.vault.getAbstractFileByPath(move.to) instanceof TFile) || app.vault.getAbstractFileByPath(move.from)) {
+				throw new Error("迁移后文件核对失败：" + move.to);
+			}
+		}
+		await commit?.();
 	} catch (error) {
 		// 失败时旧目录里其实已经空了，先回滚文件再谈删壳 —— 顺序反了会把刚回滚的文件连目录一起删掉。
 		result.rollbackFailures = await rollbackMoves(app, result.moved);

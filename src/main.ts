@@ -1,3 +1,4 @@
+import { feedValue } from "./core/feedLimits";
 import { migrateAiTools } from "./core/aiTools";
 import { markerDebugOn, setMarkerDebug, markerLog } from "./core/markerDebug";
 import { AI_ICON_NAME, AI_ICON_SVG } from "./ui/aiIcon";
@@ -20,13 +21,13 @@ import { ReadingStatsStore, setActiveReadingStats, noteStatKey } from "./core/re
 import { ReadingTimer } from "./core/readingTimer";
 import { UNREADER_ROOT, DATA_FOLDER, DATA_DIR_NAME, FONTS_FOLDER, RESOURCES_FOLDER, IMAGES_FOLDER, PRESETS_FOLDER, PROGRESS_FOLDER, NOTES_FOLDER, FEEDS_FOLDER, STATS_FOLDER, setConfiguredDataFolder, dataRootOf, normalizeDataFolder } from "./core/paths";
 import { healLibraryFolders } from "./core/libraryFolders";
-import { planDataFolderMigration, planLegacyDataFolderNesting, planDataContainerNesting, migrateDataFolder, rewriteFontReferences, dataContainerSkipNoticeId, type LibraryMigrationPlan } from "./core/libraryMigration";
+import { verifyMigrationIndex, planDataFolderMigration, planLegacyDataFolderNesting, planDataContainerNesting, migrateDataFolder, rewriteFontReferences, dataContainerSkipNoticeId, type LibraryMigrationPlan } from "./core/libraryMigration";
 import { syncVaultExclusions, clearVaultExclusions } from "./core/exclusions";
 import * as debugLog from "./core/debugLog";
 import { saveDebugReportToVault, writeReport } from "./core/debugReport";
 import { setCustomFonts, clearCustomFonts } from "./core/engineAdapter";
 import { idleYield } from "./core/idle";
-import { setLang, resolveLang, normalizeLangPref, onLangChange, t, tf, highlightColorLabel, type LangPref } from "./core/i18n";
+import { getLang, setLang, resolveLang, normalizeLangPref, onLangChange, t, tf, highlightColorLabel, type LangPref } from "./core/i18n";
 import { VIEW_TYPE_UNREADER, UNreaderView, ReaderSelectionInfo } from "./ui/readerView";
 import type { ExternalAnnotationItem } from "./core/engineAdapter";
 import { ResourceManagerModal, type ManagedResource } from "./ui/resourceManagerModal";
@@ -56,6 +57,7 @@ import { releaseNoteForVersion, releaseNoteVersionsNewestFirst, shouldPromptRele
 import { VIEW_TYPE_UNREADER_SIDEBAR, UNreaderSidebarView } from "./ui/nativeSidebarView";
 import type { NativeSidebarContext, SidePanelMode } from "./ui/sidePanels";
 import { ReleaseNotesModal } from "./ui/releaseNotesModal";
+import { watchQuickComposerClearance } from "./ui/quickComposerClearance";
 
 /** UNagent 写完库内文件后的显式刷新通道（见 UNagent 的 utils/pluginNotify.ts）。
  *
@@ -255,6 +257,7 @@ export default class UNreaderPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		addIcon(AI_ICON_NAME, AI_ICON_SVG);
+		this.register(watchQuickComposerClearance(document));
 		// 过滤 foliate 预期警告：sandbox 与 blob: CSP 拦截不影响阅读，仅刷屏
 		//
 		// ⚠️ **代理 console 绝不能抛异常**（2026-09-13 加固）：下面这些过滤器要先把
@@ -377,7 +380,7 @@ export default class UNreaderPlugin extends Plugin {
 		setActiveResourceStore(this.resourceStore);
 		this.feedStore = new FeedStore(this.app.vault, this.deviceScope(), this.feedCachePluginDir());
 		this.feedService = new FeedService(this.feedStore, () => this.settings.feeds);
-		this.feedMediaStore = new FeedMediaStore(() => this.settings.feeds);
+		this.feedMediaStore = new FeedMediaStore(() => this.settings.feeds, this.deviceScope());
 		this.register(subscribeReaderDataChanges(change => {
 			void this.onReaderDataChange(change).catch(error => {
 				console.error("[UNreader] 处理阅读数据变更失败", change.kind, error);
@@ -1107,6 +1110,7 @@ this.registerCommands();
 	onunload(): void {
 		debugLog.setDebugEnabled(false);
 		this.unloaded = true;
+		this.saveWarning?.hide();
 		this.flushSave();
 		// 退出/禁用/重载插件时先把阅读视图的当前位置交出来：视图层的去抖（800ms）
 		// 可能还没把这一拍的位置递给进度库，而下面那行只 flush「已经进库的」
@@ -1304,31 +1308,55 @@ this.registerCommands();
 	 *   ⑤ 重建存储并读新目录；
 	 *   ⑥ 落盘 settings（`dataFolder` 换新值）。
 	 */
+	private switchingFolder = false;
 	async applyDataFolder(next: string | null, options: { migrate: boolean }): Promise<DataFolderSwitchResult> {
+		const failed = (error: string): DataFolderSwitchResult =>
+			({ ok: false, error, moved: 0, removedEmpty: 0, rewrote: 0 });
+		if (this.switchingFolder) return failed("正在切换目录，请稍候");
+		this.switchingFolder = true;
+		try {
+			return await this.switchDataFolder(next, options);
+		} catch (error) {
+			return failed(String(error));
+		} finally {
+			this.switchingFolder = false;
+		}
+	}
+
+	private async switchDataFolder(next: string | null, options: { migrate: boolean }): Promise<DataFolderSwitchResult> {
 		const target = normalizeDataFolder(next);
 		const fromRoot = dataRootOf(this.settings.dataFolder);
 		const toRoot = dataRootOf(target);
 		const failed = (error: string): DataFolderSwitchResult =>
 			({ ok: false, error, moved: 0, removedEmpty: 0, rewrote: 0 });
-		if (fromRoot === toRoot) {
+		const previous = this.settings.dataFolder;
+		const commit = async (): Promise<void> => {
 			this.settings.dataFolder = target;
-			await this.persistData();
+			try {
+				await this.persistDataOrThrow();
+			} catch (error) {
+				this.settings.dataFolder = previous;
+				throw error;
+			}
+		};
+		if (fromRoot === toRoot) {
+			await commit();
 			return { ok: true, moved: 0, removedEmpty: 0, rewrote: 0 };
 		}
 		// 存储首次读盘还没完成时切根：它们的 init 会把**旧根**读完（甚至按旧根写回），
 		// 之后再重建等于白读一遍。先等到它就绪（正常情况下早已 resolve）。
-		await this.whenDataReady().catch(() => undefined);
-		await this.progress.flush().catch(() => undefined);
-		await this.presetStore.flush().catch(() => undefined);
+		await this.whenDataReady();
 		try {
 			await Promise.all([
+				this.progress.flushOrThrow(),
+				this.presetStore.flushOrThrow(),
 				this.bookIdentity.flush(),
 				this.pdfReading?.library.flush(),
 				this.feedStore.flushOrThrow(),
-				this.readingStats.flush(),
+				this.readingStats.flush(true),
 			]);
 		} catch (error) {
-			return failed(`保存当前书籍身份、订阅或阅读统计失败，已取消切换：${error instanceof Error ? error.message : String(error)}`);
+			return failed(`保存当前阅读数据失败，已取消切换：${error instanceof Error ? error.message : String(error)}`);
 		}
 
 		let moved = 0;
@@ -1338,7 +1366,12 @@ this.registerCommands();
 			if (plan.collisions.length) {
 				return failed(`目标位置已有 ${plan.collisions.length} 个同名文件（如「${plan.collisions[0]}」），请先处理冲突`);
 			}
-			const result = await migrateDataFolder(this.app, plan);
+			await verifyMigrationIndex(this.app, plan);
+			const result = await migrateDataFolder(this.app, plan, async () => {
+				// 搬运期间如果后台又在旧址写入了文件，不能把新文件落在旧目录。
+				await verifyMigrationIndex(this.app, { ...plan, moves: [] });
+				await commit();
+			});
 			if (result.error) {
 				debugLog.warn("[dataFolder] 迁移失败", result.error, result.rollbackFailures);
 				const suffix = result.rollbackFailures.length ? `；${result.rollbackFailures.length} 个文件未能自动回滚` : "";
@@ -1348,6 +1381,7 @@ this.registerCommands();
 			removedEmpty = result.removedEmpty.length;
 		}
 
+		if (!moved) await commit();
 		setConfiguredDataFolder(target);
 		await this.ensureLibraryFolders();
 		// 旧根下的字体可能在规范位（`Data/Fonts`），也可能是上一轮容器迁移因重名
@@ -1358,8 +1392,7 @@ this.registerCommands();
 			[`${fromRoot}/Fonts`, `${fromRoot}/${DATA_DIR_NAME}/Fonts`],
 			FONTS_FOLDER,
 		);
-		this.settings.dataFolder = target;
-		await this.persistData();
+		if (rewrote) await this.persistData();
 		await this.rebuildStores();
 		this.refreshAppearanceEverywhere();
 		return { ok: true, moved, removedEmpty, rewrote };
@@ -1374,8 +1407,10 @@ this.registerCommands();
 		try { this.resourceStore?.dispose(); } catch { /* ignore */ }
 		this.progress = new ProgressStore(this.app.vault, PROGRESS_FOLDER, this.deviceScope());
 		this.bookIdentity = new BookIdentityStore(this.app.vault);
-		// 统计库同样在构造期捕获目录 ⇒ 一起重建；重建前先把旧根那份待写盘的数据落地。
-		try { await this.readingStats?.flush(); } catch { /* ignore */ }
+		// 已在移动前严格保存。此处再写会在刚搬空的旧目录重新创建统计文件。
+		this.readingStats.dispose();
+		this.feedService.close();
+		this.feedMediaStore.releaseSessionUrls();
 		this.readingStats = new ReadingStatsStore(this.app.vault, STATS_FOLDER, this.deviceScope());
 		setActiveReadingStats(this.readingStats);
 		this.presetStore = new PresetStore(this.app.vault, PRESETS_FOLDER, this.app.fileManager);
@@ -1383,8 +1418,9 @@ this.registerCommands();
 		setActiveResourceStore(this.resourceStore);
 		this.feedStore = new FeedStore(this.app.vault, this.deviceScope(), this.feedCachePluginDir());
 		this.feedService = new FeedService(this.feedStore, () => this.settings.feeds);
-		this.feedMediaStore = new FeedMediaStore(() => this.settings.feeds);
+		this.feedMediaStore = new FeedMediaStore(() => this.settings.feeds, this.deviceScope());
 		await Promise.all([
+			this.readingStats.init(),
 			this.bookIdentity.init().catch(e => console.warn("[UNreader] 书籍身份索引重建失败", e)),
 			this.progress.init(this.settings.positions).then(n => {
 				// 与 onload 的链首同一口径：迁移完就清空旧字段（见那里的长注释）
@@ -1636,12 +1672,38 @@ this.registerCommands();
 	}
 
 	/** 设置页打开统一资源管理器；启用、移除与删除都走同一套插件级逻辑。 */
-	async openResourceManager(kind: SharedResourceKind, onChanged?: () => void): Promise<void> {
+	async listManagedResources(kind: SharedResourceKind): Promise<ManagedResource[]> {
 		await this.whenDataReady();
-		const resources: ManagedResource[] = this.resourceStore.list(kind).map(resource => ({
+		return this.resourceStore.list(kind).map(resource => ({
 			...resource,
 			usedBy: this.resourceUsageCount(resource.id),
 		}));
+	}
+
+	/** 设置页内联资源管理：启用/停用后同步字体与外观的实时状态。 */
+	async setManagedResourceEnabled(kind: SharedResourceKind, id: string, enabled: boolean): Promise<void> {
+		await this.whenDataReady();
+		await this.resourceStore.setEnabled(id, enabled);
+		if (kind === "font") await this.refreshCustomFonts();
+		this.refreshAppearanceEverywhere();
+	}
+
+	/** 设置页内联资源管理：删除文件并清除本机配置及预设里的悬空引用。 */
+	async removeManagedResource(kind: SharedResourceKind, id: string): Promise<boolean> {
+		await this.whenDataReady();
+		if (!await this.resourceStore.remove(id)) {
+			new Notice(t("resDeleteFailed"));
+			return false;
+		}
+		this.clearResourceReferences(id, kind);
+		if (kind === "font") await this.refreshCustomFonts();
+		this.refreshAppearanceEverywhere();
+		return true;
+	}
+
+	/** 兼容旧的资源管理弹窗入口；设置页现走上面的内联方法。 */
+	async openResourceManager(kind: SharedResourceKind, onChanged?: () => void): Promise<void> {
+		const resources: ManagedResource[] = await this.listManagedResources(kind);
 		const refresh = async (): Promise<void> => {
 			if (kind === "font") await this.refreshCustomFonts();
 			this.refreshAppearanceEverywhere();
@@ -1650,7 +1712,7 @@ this.registerCommands();
 
 		new ResourceManagerModal(this.app, kind, resources, {
 			onToggle: async (id, enabled) => {
-				await this.resourceStore.setEnabled(id, enabled);
+				await this.setManagedResourceEnabled(kind, id, enabled);
 				const resource = resources.find(item => item.id === id);
 				if (resource) resource.enabled = enabled;
 				await refresh();
@@ -1663,13 +1725,9 @@ this.registerCommands();
 						cta: t("resManagerDelete"),
 					destructive: true,
 				})) return;
-				if (!await this.resourceStore.remove(resource.id)) {
-						new Notice(t("resDeleteFailed"));
-					return;
-				}
+				if (!await this.removeManagedResource(kind, resource.id)) return;
 				const index = resources.findIndex(item => item.id === resource.id);
 				if (index >= 0) resources.splice(index, 1);
-				this.clearResourceReferences(resource.id, kind);
 				await refresh();
 					new Notice(tf("resDeleted", { name: resource.name }));
 			},
@@ -1736,6 +1794,12 @@ this.registerCommands();
 	 * 用法：`app.plugins.plugins.unreader?.getReaderSelection?.()` */
 	getReaderSelection(): ReaderSelectionInfo | null {
 		return this.getActiveReader()?.getSelectionForExternal() ?? null;
+	}
+
+	/** 给划词工具栏读取仍有效的选区。快捷键使用的最近摘录不参与工具栏显示。 */
+	getLiveReaderSelection(source?: unknown): ReaderSelectionInfo | null {
+		const reader = source instanceof UNreaderView ? source : this.getActiveReader();
+		return reader?.containerEl?.isConnected ? reader.getSelectionForExternal(true) : null;
 	}
 
 	/** 开放接口（UNagent bot 批注调用）：把草稿批注交给阅读器在 iframe 内画装饰
@@ -2475,7 +2539,7 @@ this.registerCommands();
 
 	async openBookFromNativeSidebar(path: string, navigationIntent?: number): Promise<void> {
 		const file = this.app.vault.getFileByPath(path);
-		if (!(file instanceof TFile) || (!isReaderBookFile(file) && !isPdfFile(file)) || !isBookExtEnabled(file.extension, this.settings.disabledFormats)) {
+		if (!(file instanceof TFile) || (!isPdfFile(file) && (!isReaderBookFile(file) || !isBookExtEnabled(file.extension, this.settings.disabledFormats)))) {
 			new Notice("这本书不存在，或当前阅读格式已关闭");
 			return;
 		}
@@ -2483,6 +2547,7 @@ this.registerCommands();
 		await this.openNativeSidebarCard(key, async () => {
 			const leaf = await this.openBook(file);
 			if (isPdfFile(file)) {
+				if (!this.pdfReading?.enabled()) return !!leaf;
 				const context = leaf ? await this.pdfReading?.waitForNativeSidebarContext(leaf, key) : null;
 				if (!leaf || !context) return false;
 				this.updateNativeSidebarContext(context, leaf);
@@ -3271,7 +3336,7 @@ this.registerCommands();
 		this.refreshNativeSidebarNotes();
 	}
 
-	private refreshFeedsPanels(): void {
+	refreshFeedsPanels(): void {
 		publishReaderDataChange({ kind: "feeds" });
 	}
 
@@ -3533,11 +3598,44 @@ this.registerCommands();
 		void this.persistData();
 	}
 
+	async reloadAfterFormatChange(): Promise<void> {
+		const manager = (this.app as unknown as { plugins?: {
+			disablePlugin?: (id: string) => Promise<void>;
+			enablePlugin?: (id: string) => Promise<void>;
+		} }).plugins;
+		try {
+			if (!manager?.disablePlugin || !manager.enablePlugin || this.switchingFolder) throw new Error("unavailable");
+			await this.whenDataReady();
+			await Promise.all([this.progress.flushOrThrow(), this.presetStore.flushOrThrow(), this.bookIdentity.flush(),
+				this.readingStats.flush(true), this.feedStore.flushOrThrow(), this.pdfReading?.library.flush()]);
+			await this.persistDataOrThrow();
+			const id = this.manifest.id;
+			await manager.disablePlugin(id);
+			await manager.enablePlugin(id);
+		} catch {
+			new Notice(getLang() === "zh" ? "未能重载，请检查保存状态并手动启用 UNreader" : "Reload failed. Check saved changes and enable UNreader manually.");
+		}
+	}
+
+	private saveWarning?: Notice;
 	async persistData(): Promise<void> {
 		try {
 			await this.persistDataOrThrow();
+			this.saveWarning?.hide();
+			this.saveWarning = undefined;
 		} catch (e) {
 			console.error("[UNreader] failed to save data", e);
+			const warning = this.saveWarning as { messageEl?: HTMLElement; noticeEl?: HTMLElement } | undefined;
+			if (this.unloaded || (warning?.messageEl ?? warning?.noticeEl)?.isConnected) return;
+			const body = createFragment();
+			const zh = getLang() === "zh";
+			body.createSpan({ text: zh ? "UNreader 设置未保存 " : "UNreader settings not saved " });
+			body.createEl("button", { text: zh ? "重试" : "Retry" }).addEventListener("click", () => {
+				this.saveWarning?.hide();
+				this.saveWarning = undefined;
+				void this.persistData();
+			});
+			this.saveWarning = new Notice(body, 0);
 		}
 	}
 
@@ -3816,9 +3914,9 @@ this.registerCommands();
 			this.settings.positions = this.settings.positions ?? {};
 			this.settings.feeds = Object.assign({}, DEFAULT_SETTINGS.feeds, this.settings.feeds ?? {});
 			this.settings.feeds.autoFulltext = this.settings.feeds.autoFulltext !== false;
-			this.settings.feeds.entryLimit = Math.max(20, Math.min(2000, Math.floor(Number(this.settings.feeds.entryLimit) || DEFAULT_SETTINGS.feeds.entryLimit)));
-			this.settings.feeds.imageCacheMb = Math.max(0, Math.min(2048, Math.floor(Number(this.settings.feeds.imageCacheMb) || 0)));
-			this.settings.feeds.mediaCacheMb = Math.max(0, Math.min(8192, Math.floor(Number(this.settings.feeds.mediaCacheMb) || 0)));
+			this.settings.feeds.entryLimit = feedValue("entryLimit", this.settings.feeds.entryLimit);
+			this.settings.feeds.imageCacheMb = feedValue("imageCacheMb", this.settings.feeds.imageCacheMb);
+			this.settings.feeds.mediaCacheMb = feedValue("mediaCacheMb", this.settings.feeds.mediaCacheMb);
 		// AI 面板（M2）：老 data.json 没有该键，Object.assign 补默认值；
 		// translateSelection 读法统一 `!== false`，这里只收口布尔形态。
 		this.settings.ai = Object.assign({}, DEFAULT_SETTINGS.ai, this.settings.ai ?? {});

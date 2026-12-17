@@ -1,4 +1,30 @@
 {
+	"1.0.14": {
+		"title": {
+			"zh": "设置页重构与阅读交互打磨",
+			"en": "Rebuilt settings page and refined reading interactions"
+		},
+		"summary": {
+			"zh": "UNreader 的设置页改成与 UNmemos 一致的页内五分页，所有编辑、确认、缓存清理和资源管理都在当前页展开，不再层层弹窗；同时继续打磨选区、批注、阅读器控件和 UNbot 的 AI 交接。",
+			"en": "UNreader settings now use five in-page tabs matching UNmemos, with editing, confirmations, cache cleanup and resource management expanded in place instead of stacked dialogs. Selection, annotations, reader controls and the UNbot AI handoff are refined alongside it."
+		},
+		"items": {
+			"zh": [
+				"设置页顶部固定五个分类（通用 / 书架 / 订阅 / 数据 / 更多），切页会保留各自滚动位置；设置搜索命中隐藏分类时会先切过去，再定位到对应项。手机、平板和桌面共用同一套页内布局。",
+				"自定义按钮编辑、命令搜索、排除目录、数据目录迁移预览、缓存清理确认，以及字体和背景图片资源管理都在设置页内完成；图片资源直接显示缩略图，不再进入弹窗。",
+				"订阅条目上限、图片和播客下载上限可在设置页直接调整；降低上限或清理缓存会在原位置显示确认条，操作失败时保留按钮供重试。",
+				"阅读选区与批注交互精简：去掉重复的选区描边，统一点击已有高亮、批注预览和划词工具条的响应，改善手机和平板拖选时工具条消失或输入框被键盘遮挡的问题；顶部进度和底部控件避让也重新校准。",
+				"AI 入口和文案统一到 UNbot：划词翻译与其他选区 AI 任务交给 UNbot 当前对话处理，未安装或未配置时给出对应指引。阅读格式关闭说明也更清楚：关闭电子书格式只隐藏书架中的书并保留进度和标注，PDF 和 Markdown 只关闭增强功能，HTML 仍从文件列表打开。"
+			],
+			"en": [
+				"Settings now have five fixed top tabs (General / Shelf / Feeds / Data / More), with each tab retaining its scroll position. A settings search that matches a hidden tab switches there first before locating the item. Phone, tablet and desktop share the same in-page layout.",
+				"Custom button editing, command search, excluded folders, data-folder migration preview, cache-clear confirmation, and font and background-image resource management all happen inside Settings. Image resources show thumbnails directly instead of opening a dialog.",
+				"Feed item limits and image or podcast download limits can be adjusted in Settings. Lowering a limit or clearing a cache shows an inline confirmation; failed actions keep their buttons available for retry.",
+				"Simpler selection and annotation interactions: duplicated selection outlines are removed, and clicks on existing highlights, annotation previews and the selection toolbar share one response. Dragging selections on phones and tablets no longer loses the toolbar or hides inputs behind the keyboard, and top-progress and bottom-control clearance is recalibrated.",
+				"AI entry points and copy now use UNbot: translation and other selection AI tasks go to the current UNbot conversation, with guidance when UNbot is missing or unconfigured. Reading-format descriptions are clearer too: disabling a book format hides it from the shelf while keeping progress and annotations; PDF and Markdown only disable enhancements; HTML still opens from Files."
+			]
+		}
+	},
 	"1.0.13": {
 		"title": {
 			"zh": "PDF 阅读增强、统一搜索与批注体验",

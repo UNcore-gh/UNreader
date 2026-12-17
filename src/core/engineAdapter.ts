@@ -1,5 +1,4 @@
 import { addHighlightCommentMarker, COMMENT_MARKER_CLASS } from "./highlightCommentMarker";
-import { markerDebugOn, markerLog } from "./markerDebug";
 // 必须在 foliate 模块前求值：插件重载时其 customElements.define 会重复注册抛错
 import "./foliateGuard";
 import "../../vendor/foliate-js/view.js";
@@ -30,7 +29,6 @@ import { bindFrameSidebarTouch } from "./frameSidebarTouch";
 import { isResourceEnabled, resolveResourceReference } from "./resourceStore";
 import { refreshHighlightPalette } from "./obsidianCapabilities";
 import { openExternalLink } from "./externalLink";
-import { clearSelectionOutline, SELECTION_FILL_CLEAR_CSS, showSelectionOutline } from "../ui/selectionOutline";
 
 /* —— 一次性测量探针/引擎宿主层的固定样式：官方 lint 禁止 `el.style.x = "字面量"`，
    统一收敛成模块常量后按变量赋值（值与注入时机逐字节不变，只是不再触发规则）。 —— */
@@ -403,7 +401,6 @@ export interface EngineHandlers {
 	onFootnoteRender: (view: RawFoliateView, href: string, anchor?: { x: number; y: number }) => void
 	onInlineFootnote: (html: string, href: string, jump?: () => void, anchor?: { x: number; y: number }, desktopHover?: boolean) => void
 	onShowAnnotation: (cfi: string, range: Range | null) => void
-	onShowHighlightComment?: (cfi: string) => void
 	/** 三方插件（UNagent bot）点中草稿批注的角标：原样回传宿主侧 id。 */
 	onExternalAnnotationClick?: (id: string) => void
 	onFrameReady?: (doc: Document) => void
@@ -898,7 +895,6 @@ ${imageRule}
 ${glassRule}
 ${paraIndentRule}
 html {
-	--ur-selection-accent: ${accent};
 	font-size: ${app.fontSize}px !important;
 }
 ${LEGACY_FONT_SIZE_RULES}
@@ -1161,7 +1157,6 @@ export class EngineAdapter {
 	private contSectionEls = new Map<number, HTMLElement>()
 	private contFrames = new Map<number, ContFrame>()
 	/** 当前挂虚线框的章节文档：跨章换选区时只清上一章，不触碰别处。 */
-	private outlineDoc: Document | null = null
 	/** 渲染在途的章节（`renderSection` 尚未返回）。
 	 *  占位记录没有 iframe，仅凭 `contFrames` 里有记录无法判断「renderSection 还在跑」还是
 	 *  「上一轮静默夭折」：把在途当陈旧会重复渲染出双 iframe，把陈旧当在途则目标章永远等不到。
@@ -1465,7 +1460,6 @@ export class EngineAdapter {
 		const el = this.el
 		if (!el) throw new Error("Engine not mounted")
 		this.highlights.clear()
-		this.commentedHighlights.clear()
 		this.tocIdBySection.clear()
 		this.sortedTocSections = []
 		this.restorePending = null
@@ -1614,7 +1608,6 @@ export class EngineAdapter {
 		const el = this.el
 		if (!el) throw new Error("Engine not mounted")
 		this.highlights.clear()
-		this.commentedHighlights.clear()
 		// 当前唯一支持的阅读模式：连续滚动（分页模式已删除）
 		return this.loadContinuous(target, lastLocation, appearance)
 	}
@@ -2756,97 +2749,6 @@ export class EngineAdapter {
 		return null;
 	}
 
-	/** 与标注列表同步，布局重排时则随高亮矩形一起重新挂载。 */
-	syncHighlightCommentMarkers(items: readonly { anchor: string; comment?: string }[]): void {
-		const commented = items.filter(item => item.comment?.trim())
-		this.commentedHighlights = new Set(commented.map(item => item.anchor))
-		this.highlightComments = new Map(commented.map(item => [item.anchor, item.comment!.trim()]))
-		// 数字角标序号：按批注在列表中的先后 1-based 编号（对齐 UNagent bot 的批注序号）。
-		// 序号跟着 anchor 走，重排/重绘时同一条批注始终显示同一个数字。
-		this.commentIndexes = new Map(commented.map((item, i) => [item.anchor, i + 1]))
-		for (const [cfi, data] of this.contHL) this.syncHighlightCommentMarker(cfi, data.els)
-		if (this.markerDebugOn()) {
-			markerLog("sync", {
-				items: items.length,
-				commented: commented.length,
-				contHL: this.contHL.size,
-				cont: this.isContinuous,
-				rendered: this.continuousRendered,
-				match: commented.filter(i => this.contHL.has(i.anchor)).length,
-				anchors: commented.map(i => i.anchor.slice(0, 30)),
-				keys: [...this.contHL.keys()].map(k => k.slice(0, 30)),
-			})
-		}
-	}
-
-	private syncHighlightCommentMarker(cfi: string, boxes: HTMLElement[]): void {
-		const first = boxes[0]
-		if (!first) {
-			if (this.markerDebugOn()) markerLog("marker", { cfi: cfi.slice(0, 40), error: "no-boxes" })
-			return
-		}
-		const marker = first.querySelector<HTMLElement>(`.${COMMENT_MARKER_CLASS}`)
-		const comment = this.commentTextFor(cfi)
-		const index = this.commentIndexes.get(cfi)
-		if (marker && (marker.dataset.previewComment !== comment || marker.dataset.index !== String(index))) marker.remove()
-		if (!this.commentedHighlights.has(cfi)) marker?.remove()
-		else if (!first.querySelector(`.${COMMENT_MARKER_CLASS}`)) addHighlightCommentMarker(first, {
-			comment,
-			quote: this.contHL.get(cfi)?.text,
-			index,
-			onActivate: () => this.handlers?.onShowHighlightComment?.(cfi),
-		})
-		if (this.markerDebugOn()) {
-			const now = first.querySelector<HTMLElement>(`.${COMMENT_MARKER_CLASS}`)
-			const doc = first.ownerDocument
-			const styleEl = doc?.getElementById("unreader-comment-marker-style")
-			let info: Record<string, unknown> = {
-				cfi: cfi.slice(0, 40),
-				commented: this.commentedHighlights.has(cfi),
-				index: index ?? null,
-				commentLen: comment.length,
-				boxes: boxes.length,
-				hasMarker: !!now,
-				numbered: now?.classList.contains("is-numbered") ?? false,
-				markerIndex: now?.dataset.index ?? null,
-				styleInjected: !!styleEl,
-				hlConnected: first.isConnected,
-			}
-			if (now) {
-				const r = now.getBoundingClientRect()
-				const cs = doc.defaultView?.getComputedStyle(now)
-				const hlCs = doc.defaultView?.getComputedStyle(first)
-				const num = now.querySelector<HTMLElement>(".unreader-comment-marker-num")
-				const numCs = num ? doc.defaultView?.getComputedStyle(num) : null
-				info = {
-					...info,
-					rect: `${r.x.toFixed(0)},${r.y.toFixed(0)} ${r.width.toFixed(0)}x${r.height.toFixed(0)}`,
-					vis: cs?.visibility,
-					disp: cs?.display,
-					op: cs?.opacity,
-					hlOverflow: hlCs?.overflow,
-					hlZ: hlCs?.zIndex,
-					numBg: numCs?.backgroundColor ?? null,
-					numSize: numCs ? `${numCs.width}x${numCs.height}` : null,
-					numText: num?.textContent ?? null,
-				}
-			}
-			markerLog("marker", info)
-		}
-	}
-
-	/** 批注图标诊断开关：`localStorage["unreader-marker-debug"] === "1"`。 */
-	private markerDebugOn(): boolean {
-		return markerDebugOn()
-	}
-
-	private commentTextFor(cfi: string): string {
-		return this.highlightComments.get(cfi) ?? ""
-	}
-
-	private commentedHighlights = new Set<string>()
-	private highlightComments = new Map<string, string>()
-	private commentIndexes = new Map<string, number>()
 
 	/* ---------------- 三方插件（UNagent bot）的草稿批注装饰 ---------------- */
 
@@ -2863,6 +2765,13 @@ export class EngineAdapter {
 	 *  （换书后旧书的批注不能画到新书上）。 */
 	setExternalAnnotations(items: readonly ExternalAnnotationItem[]): void {
 		const next = items.filter(item => item && typeof item.id === "string" && item.id.trim())
+		// 滚动和键盘变化会反复提交同一份草稿。保留角标节点，让按下和松手落在同一个按钮。
+		if (next.length === this.extAnnos.length && next.every((item, index) => {
+			const previous = this.extAnnos[index]!
+			return item.id === previous.id && item.cfi === previous.cfi && item.text === previous.text
+				&& item.index === previous.index && item.comment === previous.comment
+				&& item.sourcePath === previous.sourcePath
+		})) return
 		this.extAnnos = next.map(item => ({ ...item }))
 		// 整份替换：先清掉所有旧视觉，再按新表重画。旧 id 不在新表里的必须消失。
 		for (const visual of this.extAnnoVisuals.values()) this.clearExternalAnnotationVisual(visual)
@@ -3161,7 +3070,6 @@ export class EngineAdapter {
 		this.syntheticBook = null
 		this.bookFormat = "epub"
 		this.highlights.clear()
-		this.commentedHighlights.clear()
 		// 外部批注是「当前会话的草稿装饰」，随阅读器销毁一并作废：留着会在下次开书时
 		// 画到别的内容上（extAnnos 里的 sourcePath 只能挡住换书，挡不住同书重开）。
 		this.extAnnos = []
@@ -3170,8 +3078,6 @@ export class EngineAdapter {
 		this.footnoteHandler = null
 		if (this.contPruneTimer) { try { window.clearTimeout(this.contPruneTimer) } catch { /* ignore */ } this.contPruneTimer = 0 }
 		this.contSectionEls.clear()
-		if (this.outlineDoc) clearSelectionOutline(this.outlineDoc, this)
-		this.outlineDoc = null
 		this.contFrames.forEach(f => {
 			f.stopSidebarTouch?.()
 			try { f.ro?.disconnect() } catch { /* ignore */ }
@@ -4421,9 +4327,6 @@ export class EngineAdapter {
 		// `auto` 只在真的超宽时出现滚动条（浏览器行为）。**不加 `!important`**：
 		// 作者显式声明 `overflow-x:hidden` 是他的选择。
 		base.textContent = `${NOTE_HIDE_CSS}
-${SELECTION_FILL_CLEAR_CSS}
-.unreader-selection-outline-layer{position:fixed;inset:0;z-index:20;pointer-events:none;overflow:hidden;contain:layout style paint;}
-.unreader-selection-outline{position:absolute;box-sizing:border-box;border:1.5px dashed var(--ur-selection-accent,var(--interactive-accent,#4c6ef5));border-radius:6px;background:transparent!important;pointer-events:none;}
 html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pan-y;-webkit-text-size-adjust:100%!important;text-size-adjust:100%!important;}body{position:relative;-webkit-touch-callout:none;}.unreader-hl-rect{position:absolute;border-radius:2px;pointer-events:auto;cursor:pointer;z-index:1;mix-blend-mode:multiply;}
 /* 三方插件（UNagent bot）的草稿批注装饰：与 UNagent 自己的 .UNagent-annotation-text
    同一套视觉（淡强调色底 + 点状下划线），但画在 frame 内 —— 宿主物理上进不来。
@@ -4459,7 +4362,7 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 		// 必须带上：否则无样式页面里的 `font-family` 会指向一个从未定义的字族，
 		// 用户选的自定义字体在网页模式下静默失效（FontFace 注册是另一条保险）。
 		return `${app.customFontRules ?? ""}
-:where(html){--ur-selection-accent:${accent};background:canvas;color:canvastext}
+:where(html){background:canvas;color:canvastext}
 :where(body){font-family:${app.fontFamily};font-size:${app.fontSize}px;line-height:${app.lineHeight}}
 :where(img,video,canvas){max-width:100%;height:auto}
 :where(a){color:${accent}}
@@ -4813,13 +4716,11 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 		d.addEventListener("pointerup", () => {
 			const sel = d.defaultView?.getSelection?.() ?? null
 			if (sel && !sel.isCollapsed) this.noteSelectionActivity()
-			this.paintSelectionOutline(d)
 			window.setTimeout(() => this.emitSelectionFromFrame(f), 0)
 		})
 		let selDeb = 0
 		d.addEventListener("selectionchange", () => {
 			this.noteSelectionActivity()
-			this.paintSelectionOutline(d)
 			window.clearTimeout(selDeb)
 			selDeb = window.setTimeout(() => this.emitSelectionFromFrame(f), 260)
 		})
@@ -4882,29 +4783,6 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 			const cfi = this.rangeCFI(d, range)
 			this.handlers?.onSelection?.({ text, cfi, rect })
 		} catch { /* ignore */ }
-	}
-
-	/** 章节 iframe 内的选区框；固定定位层随整章 iframe 一起滚动。 */
-	private paintSelectionOutline(doc: Document): void {
-		let range: Range | null = null;
-		try {
-			const selection = doc.getSelection();
-			if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
-				range = selection.getRangeAt(0);
-			}
-		} catch {
-			range = null;
-		}
-		if (!range) {
-			clearSelectionOutline(doc, this);
-			if (this.outlineDoc === doc) this.outlineDoc = null;
-			return;
-		}
-		if (this.outlineDoc && this.outlineDoc !== doc) {
-			clearSelectionOutline(this.outlineDoc, this);
-		}
-		this.outlineDoc = doc;
-		showSelectionOutline(doc, this, range);
 	}
 
 	/** 注释目标判定选择器：目标元素落在这些容器内才算"注释正文"（脚注/尾注/评注）。
@@ -7104,7 +6982,6 @@ ${darkBase}
 			}
 			if (els.length || styled.length) {
 				this.contHL.set(cfi, { text, color, els, range, styled })
-				this.syncHighlightCommentMarker(cfi, els)
 				for (const elx of els) {
 					elx.addEventListener("click", (ev: MouseEvent) => {
 						ev.stopPropagation()

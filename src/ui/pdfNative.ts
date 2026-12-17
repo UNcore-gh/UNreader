@@ -68,7 +68,8 @@ export function pdfPageNumber(page: HTMLElement): number {
 
 /** 内层 pdf.js 查看器；拿不到（旧版 Obsidian / 尚未 pagesinit）时返回 null。 */
 export function pdfJsViewer(child: PdfChild): PdfJsViewer | null {
-	const inner = child.pdfViewer.pdfViewer;
+	// 原生页关闭后到下一帧清理前，外层查看器也可能已经释放。
+	const inner = child.pdfViewer?.pdfViewer;
 	if (!inner || typeof inner.currentScale !== "number" || !("currentScaleValue" in inner)) return null;
 	return inner;
 }

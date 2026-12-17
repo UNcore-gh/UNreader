@@ -13,6 +13,7 @@ import {
 	TYPOGRAPHY_CHUNK_INSTRUCTION,
 	TYPOGRAPHY_BLOCK_INSTRUCTION,
 	SEGMENTED_TRANSLATION_INSTRUCTION,
+	systemLanguageName,
 	withSystemLanguage,
 	type AiBlock,
 } from "../core/aiTasks";
@@ -30,7 +31,7 @@ export interface AiResultCard {
 }
 
 export interface AIPanelCallbacks {
-	/** Obsidian app 实例（检测 UNagent 与打开设置页用） */
+	/** Obsidian app 实例（检测 UNbot 与打开设置页用） */
 	app: App
 	/** 实时读取（面板每次 render 现查，不缓存 getAI 的结论） */
 	getSettings: () => AiSettings
@@ -263,7 +264,7 @@ export class AIPanel {
 		this.updateRunArea();
 	}
 
-	/** 选区交给 UNagent 的等待窗也是面板生命周期的一部分。 */
+	/** 选区交给 UNbot 的等待窗也是面板生命周期的一部分。 */
 	cancelSelectionHandoff(): void {
 		this.selectionHandoffAbort?.abort();
 		this.selectionHandoffAbort = null;
@@ -317,19 +318,10 @@ export class AIPanel {
 		const quickLabel = routing.createEl("label", { cls: "unreader-ai-routing-row" });
 		const quickCopy = quickLabel.createDiv({ cls: "unreader-ai-routing-copy" });
 		quickCopy.createSpan({ cls: "unreader-ai-routing-title", text: "正文快速输入框" });
-		quickCopy.createSpan({ cls: "unreader-ai-routing-hint", text: "关闭后在 UNagent 聊天面板回答" });
+		quickCopy.createSpan({ cls: "unreader-ai-routing-hint", text: "关闭后在 UNbot 聊天面板查看回答" });
 		const quick = quickLabel.createEl("input", { cls: "unreader-ai-routing-switch", type: "checkbox", attr: { "aria-label": "正文快速输入框" } });
 		quick.checked = this.getSettings().quickComposer !== false;
 		quick.addEventListener("change", () => this.callbacks.onPatch({ quickComposer: quick.checked }));
-		const sessionLabel = routing.createEl("label", { cls: "unreader-ai-routing-row" });
-		const sessionCopy = sessionLabel.createDiv({ cls: "unreader-ai-routing-copy" });
-		sessionCopy.createSpan({ cls: "unreader-ai-routing-title", text: "打开会话" });
-		sessionCopy.createSpan({ cls: "unreader-ai-routing-hint", text: "选择接着聊，或开始新对话" });
-		const session = sessionLabel.createEl("select", { cls: "unreader-ai-routing-session", attr: { "aria-label": "AI 打开会话" } });
-		session.createEl("option", { value: "current", text: "当前会话" });
-		session.createEl("option", { value: "new", text: "新建会话" });
-		session.value = this.getSettings().newConversation === true ? "new" : "current";
-		session.addEventListener("change", () => this.callbacks.onPatch({ newConversation: session.value === "new" }));
 
 		this.addBtn = body.createDiv({ cls: "unreader-ai-add", text: "＋ 创建新工具", attr: { role: "button", tabindex: "0", "aria-label": "创建新工具" } });
 		this.addBtn.addEventListener("click", () => this.openEditor({ kind: "custom-new", scope: "full", enabled: true, mode: "rewrite" }));
@@ -346,7 +338,7 @@ export class AIPanel {
 		this.statusDotEl.removeClass("is-ok", "is-bad");
 		if (detection.available) {
 			this.statusDotEl.addClass("is-ok");
-			this.statusTextEl.setText(`UNagent 已连接 · ${detection.api?.describeModel() ?? "未知模型"}`);
+			this.statusTextEl.setText(`UNbot 已连接 · ${detection.api?.describeModel() ?? "未知模型"}`);
 			this.statusActionBtn.show();
 			setIcon(this.statusActionBtn, "settings");
 			this.statusActionBtn.onclick = () => this.openUnagentSettings();
@@ -364,7 +356,7 @@ export class AIPanel {
 			this.statusActionBtn.onclick = () => {
 				const enabled = appApi.plugins?.enablePlugin?.("unagent");
 				void enabled?.then(() => {
-					new Notice("UNagent 已启用");
+					new Notice("UNbot 已启用");
 					this.render();
 				}).catch(() => new Notice("启用失败：请到 设置 → 第三方插件 手动启用"));
 			};
@@ -386,9 +378,9 @@ export class AIPanel {
 				new Notice(fallback);
 			}
 		};
-		if (reason === "not-installed") openTab("community-plugins", "请到 设置 → 第三方插件 安装 UNagent");
-		else if (reason === "no-method") openTab("community-plugins", "请到 设置 → 第三方插件 更新 UNagent");
-		else openTab("unagent", "请到 设置 → UNagent 配置模型");
+		if (reason === "not-installed") openTab("community-plugins", "请到 设置 → 第三方插件 安装 UNbot");
+		else if (reason === "no-method") openTab("community-plugins", "请到 设置 → 第三方插件 更新 UNbot");
+		else openTab("unagent", "请到 设置 → UNbot 配置模型");
 	}
 
 	private openUnagentSettings(): void {
@@ -400,7 +392,7 @@ export class AIPanel {
 		for (const scope of ["full", "selection"] as const) {
 			const section = this.customListEl.createDiv({ cls: "unreader-ai-tool-section", attr: { "data-scope": scope } });
 			section.createDiv({ cls: "unreader-ai-section-title", text: scope === "full" ? "全文工具" : "选中文本工具" });
-			section.createDiv({ cls: "unreader-ai-form-hint", text: scope === "full" ? "处理当前文章或章节，结果替换正文，可切回原文。" : "选中文字后使用，回答显示在 UNagent 中。" });
+			section.createDiv({ cls: "unreader-ai-form-hint", text: scope === "full" ? "处理当前文章或章节，结果替换正文，可切回原文。" : "选中文字后运行，回答会接在 UNbot 当前对话里。" });
 			if (scope === "selection" && !hasUnagentSelectionHandoff(this.callbacks.app)) {
 				section.createDiv({
 					cls: "unreader-ai-form-hint unreader-ai-selection-handoff-warning",
@@ -540,10 +532,12 @@ export class AIPanel {
 			new Notice(`「${tool.name}」已停用：在 AI 面板里点“启用”`);
 			return;
 		}
-		const effectivePrompt = withSystemLanguage(tool.prompt);
+		if (tool.scope === "selection") {
+			void this.startSelectionTask(`${tool.prompt.trim()}（用${systemLanguageName()}回答，保留代码、公式、链接和专有名词。）`, selectionText);
+			return;
+		}
 		const typography = tool.mode === "typography";
-		if (tool.scope === "selection") void this.startSelectionTask(tool.name, effectivePrompt, selectionText);
-		else void this.startFullTask(tool.name, effectivePrompt, typography);
+		void this.startFullTask(tool.name, withSystemLanguage(tool.prompt), typography);
 	}
 
 	/** 划词工具栏「统一 AI 入口」的悬浮名单：**只列对选中文字可用的工具**
@@ -656,22 +650,22 @@ export class AIPanel {
 		}
 	}
 
-	/** 点击前锁定原文，随后打开 UNagent；不再在正文下方创建结果卡片。 */
-	private async startSelectionTask(title: string, system: string, injectedText?: string): Promise<void> {
+	/** 点击前锁定原文，随后打开 UNbot；不再在正文下方创建结果卡片。 */
+	private async startSelectionTask(system: string, injectedText?: string): Promise<void> {
 		const selection = injectedText?.trim() || this.callbacks.getSelectionText()?.trim() || this.selectionAtOpen;
 		if (!selection) {
 			new Notice("请先在正文中选中文字，再运行该工具");
 			return;
 		}
-		this.cancelSelectionHandoff();
+		if (this.selectionHandoffAbort) return;
 		const controller = new AbortController();
 		this.selectionHandoffAbort = controller;
 		try {
 			const handedOff = await openUnagentSelectionChat(this.callbacks.app, system, selection, {
-				...this.getSettings(),
+				quickComposer: this.getSettings().quickComposer,
 				signal: controller.signal,
 			});
-			if (handedOff) {
+			if (handedOff && !controller.signal.aborted) {
 				if (this.selectionHandoffAbort === controller) this.selectionHandoffAbort = null;
 				this.close();
 			}

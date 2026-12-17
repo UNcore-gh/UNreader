@@ -1,3 +1,4 @@
+import { feedValue } from "./feedLimits";
 import type { FeedEntry, FeedSettings } from "../types";
 import { extractFulltext, mergeExtractedArticles, type ExtractedArticle } from "./articleExtractor";
 import { fetchPageForExtraction, fetchParsedFeed, resolveFeedInput, type FeedResolution } from "./feedFetcher";
@@ -269,8 +270,7 @@ export class FeedService {
 	}
 
 	private limit(): number {
-		const value = Math.floor(this.getSettings().entryLimit);
-		return Number.isFinite(value) ? Math.max(20, Math.min(2000, value)) : 200;
+		return feedValue("entryLimit", this.getSettings().entryLimit);
 	}
 
 	private assertOpen(): void {

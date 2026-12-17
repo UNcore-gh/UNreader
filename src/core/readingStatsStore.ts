@@ -186,13 +186,13 @@ export class ReadingStatsStore {
 	}
 
 	/** 立即落盘（去抖窗口内的那次写）。关闭视图 / 退出应用 / 数据根切换时调用。 */
-	async flush(): Promise<void> {
+	async flush(strict = false): Promise<void> {
 		if (this.timer != null) {
 			window.clearTimeout(this.timer)
 			this.timer = null
 		}
 		if (!this.loaded) return
-		await this.enqueueWrite()
+		await this.enqueueWrite(strict)
 	}
 
 	dispose(): void {
@@ -210,13 +210,13 @@ export class ReadingStatsStore {
 		}, WRITE_DEBOUNCE_MS)
 	}
 
-	private enqueueWrite(): Promise<void> {
-		const next = this.chain.catch(() => undefined).then(() => this.writeNow())
+	private enqueueWrite(strict = false): Promise<void> {
+		const next = this.chain.catch(() => undefined).then(() => this.writeNow(strict))
 		this.chain = next
 		return next
 	}
 
-	private async writeNow(): Promise<void> {
+	private async writeNow(strict: boolean): Promise<void> {
 		try {
 			await this.ensureFolder()
 			const items: Record<string, ReadingStat> = {}
@@ -225,6 +225,7 @@ export class ReadingStatsStore {
 			await this.vault.adapter.write(this.filePath, JSON.stringify(payload))
 		} catch (error) {
 			debugWarn("[stats] 写盘失败", error)
+			if (strict) throw error
 		}
 	}
 

@@ -255,7 +255,7 @@
 /* 页首动画期间，使用脚本逐帧测得的坐标。按钮命中区、竖线和三道横线必须同时
    改变尺寸与位置，否则内部图形会继续用自己的过渡追赶已经移动的命中区。 */
 :is(.unreader-root, .unreader-md-root).is-header-following .unreader-immersion-switch,
-:is(.unreader-root, .unreader-md-root).is-header-following .unreader-immersion-switch-pull > span,
+:is(.unreader-root, .unreader-md-root).is-header-following .unreader-immersion-switch-pull span,
 :is(.unreader-root, .unreader-md-root).is-header-following .unreader-progress {
 	transition: none;
 }
@@ -326,6 +326,31 @@
 	width: calc(8.5 * var(--ur-u));
 	height: var(--ur-immersion-switch-bar-height);
 	transition: top 0.3s ease-in-out;
+}
+
+/* 手机悬浮页首：保留展开时的布局尺寸，向上平移绳结和触摸区。
+   竖线一起平移并由上端裁切，避免每帧改线高、按钮高度和三道横线的布局。 */
+.unreader-root .unreader-immersion-switch.is-floating-header-cord {
+	--ur-cord-open: max(calc(30 * var(--ur-u)), calc(var(--ur-cord-header-bottom) + 6 * var(--ur-u)));
+	--ur-immersion-switch-grip-top: var(--ur-cord-open);
+	--ur-cord-slide: calc((1 - var(--ur-cord-open-fraction)) * (30 * var(--ur-u) - var(--ur-cord-open)));
+}
+.unreader-root .is-floating-header-cord .unreader-immersion-switch-pull {
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	clip-path: inset(var(--ur-immersion-switch-stem-top) 0 0);
+}
+.unreader-root .is-floating-header-cord .unreader-immersion-switch-cord {
+	position: absolute;
+	inset: 0;
+	transform: translateY(var(--ur-cord-slide));
+}
+.unreader-root.is-header-following .is-floating-header-cord .unreader-immersion-switch-cord {
+	will-change: transform;
+}
+.unreader-root .is-floating-header-cord .unreader-immersion-switch-hit {
+	transform: translateY(var(--ur-cord-slide));
 }
 .unreader-immersion-switch-bar-long {
 	top: calc(var(--ur-immersion-switch-grip-top) + var(--ur-immersion-switch-bar-step));
@@ -4799,125 +4824,301 @@ body.is-tablet .unreader-search {
 	background-color: transparent;
 }
 
-/* ---------- 设置页 · 自定义按钮编辑卡（自绘，不走官方横向行） ---------- */
-/* 判据 = 窄屏优先：官方 `.setting-item` 的 info 列会被右侧控件挤到几十像素，
-   中文标题逐字竖排、输入框压到看不见、toggle 没文字标签（用户 2026-10-11 报障）。
-   这里清空官方壳自绘整张卡：每个字段都带可见文字标签（不靠 placeholder 猜），
-   命令 id 完整显示可换行，位置开关是「点亮式」短字 chip 而非长句 toggle。 */
-.unreader-cb-card {
-	display: block;
-	padding: 10px 0 12px;
+/* 设置首页与详情。按设置窗口的真实可用宽度排版，手机、平板分屏和窄桌面共用一套断点。
+   ⚠️ 纵向堆叠时绝不能给 `.setting-item-info` 写 `flex-basis`：在 column flex 里它会变成
+   高度，把标题与控件之间撑出一整块空白（2026-12-17 手机设置页报障）。 */
+.setting-group.unreader-setting-group > .setting-item-heading {
+	min-height: 24px;
+	margin: 0 0 6px;
+	padding-block: 0;
 }
-
-/* 第一行：命令（完整 id，允许换行，用户要能确认绑了哪条命令） */
-.unreader-cb-cmd {
-	display: flex;
-	align-items: baseline;
-	gap: 6px;
-	flex-wrap: wrap;
-	min-width: 0;
-}
-
-.unreader-cb-cmd-label {
+.setting-group.unreader-setting-group + .setting-group.unreader-setting-group { margin-top: 16px; }
+.unreader-setting-group .setting-items > .setting-item,
+.unreader-detail .setting-items > .setting-item,
+.unreader-settings.unreader-detail.modal-content > .setting-item,
+.unreader-setting-group.unreader-settings > .setting-item {
 	flex: 0 0 auto;
-	font-size: var(--font-ui-smaller);
+	min-height: 46px;
+	padding-block: 8px;
+	gap: 10px;
+	align-items: center;
+}
+.unreader-setting-group .setting-item-control button.unreader-resource-link {
+	padding-inline: 6px;
+	background: transparent;
+	box-shadow: none;
 	color: var(--text-muted);
 }
-
-.unreader-cb-cmd-id {
-	flex: 1 1 auto;
+.unreader-setting-group .setting-item-control button.unreader-resource-link:hover {
+	background: var(--background-modifier-hover);
+}
+.unreader-settings .setting-item-info,
+.unreader-setting-group .setting-item-info,
+.unreader-detail .setting-item-info {
 	min-width: 0;
-	font-size: var(--font-ui-smaller);
-	color: var(--text-normal);
-	/* 长命令 id（unreader:highlight-selection-yellow）在窄屏换行而不是被省略号截断 */
-	word-break: break-all;
 	overflow-wrap: anywhere;
 }
-
-/* 第二行：名称 + 图标两个带标签的输入框（窄屏纵向，宽屏并排） */
-.unreader-cb-fields {
-	display: flex;
+.unreader-detail, .unreader-setting-group { container-type: inline-size; }
+.unreader-detail .setting-item-control, .unreader-setting-group .setting-item-control {
+	flex: 0 1 auto;
 	flex-wrap: wrap;
-	gap: 8px 12px;
-	margin-top: 8px;
+	max-width: 60%;
+	justify-content: flex-end;
 }
-
-.unreader-cb-field {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	flex: 1 1 150px;
-	min-width: 0;
+.unreader-settings .setting-item-description,
+.unreader-setting-group .setting-item-description,
+.unreader-detail .setting-item-description {
+	overflow-wrap: anywhere;
 }
-
-.unreader-cb-field-label {
-	font-size: var(--font-ui-smaller);
+.unreader-setting-group .setting-item.unreader-settings.mod-navigable .setting-item-control {
+	flex: 0 1 auto;
+	width: auto;
+	max-width: 45%;
+	justify-content: flex-end;
+}
+.unreader-setting-group .setting-item.unreader-settings.mod-navigable .setting-item-control button.unreader-open-page {
+	width: auto;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 	color: var(--text-muted);
 }
-
-.unreader-cb-input {
-	width: 100%;
+.unreader-setting-group .setting-item.mod-navigable .setting-item-value {
 	min-width: 0;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
-
-/* 第三行：出现位置（两个点亮式 chip，短字「工具栏」/「划词」） */
-.unreader-cb-show {
+.unreader-setting-group .setting-item.unreader-settings.mod-toggle .setting-item-control,
+.unreader-detail .setting-item.unreader-settings.mod-toggle .setting-item-control {
+	flex: 0 0 auto;
+	width: auto;
+	max-width: none;
+	justify-content: flex-end;
+}
+.unreader-settings.unreader-language,
+.unreader-settings.unreader-cb-card {
 	display: flex;
 	align-items: center;
 	gap: 6px;
 	flex-wrap: wrap;
-	margin-top: 10px;
 }
-
-.unreader-cb-show-label {
+.unreader-settings.unreader-language { justify-content: space-between; gap: 10px; }
+.unreader-grip { flex: 0 0 auto; color: var(--text-muted); cursor: grab; }
+.unreader-grip svg { pointer-events: none; }
+.unreader-detail .setting-item.unreader-settings.unreader-cb-card {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	padding-block: 10px;
+}
+.unreader-cb-chips {
+	display: flex;
+	align-items: center;
+	flex: 0 0 auto;
+	flex-wrap: wrap;
+	gap: 6px;
+	max-width: 100%;
+}
+.unreader-detail .unreader-cb-card button.unreader-edit-button {
+	display: flex;
+	align-items: center;
+	background: transparent;
+	box-shadow: none;
+	flex: 1 1 120px;
+	min-width: 0;
+	justify-content: flex-start;
+	padding-inline: 8px;
+	gap: 8px;
+}
+.unreader-edit-button span:last-child {
+	min-width: 0;
+	display: -webkit-box;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	text-overflow: ellipsis;
+}
+.unreader-detail .unreader-cb-card button.unreader-cb-chip {
 	font-size: var(--font-ui-smaller);
+	padding-inline: 10px;
+	box-shadow: none;
+	background: var(--background-secondary);
 	color: var(--text-muted);
-	margin-right: 2px;
 }
-
-/* chip 未点亮 = 普通描边；点亮 = accent 面 + 反色字（语义 token，深浅主题都对）。
-   不用 toggle：它没有文字、窄屏也只有一个小圆点，看不出是干什么的。 */
-.unreader-cb-chip {
-	padding: 3px 12px;
-	border: 1px solid var(--background-modifier-border);
-	border-radius: var(--radius-s);
-	background-color: transparent;
-	color: var(--text-muted);
-	font-size: var(--font-ui-smaller);
-	cursor: pointer;
-	user-select: none;
-}
-
-.unreader-cb-chip.is-on {
-	background-color: var(--interactive-accent);
-	border-color: var(--interactive-accent);
+.unreader-detail .unreader-cb-card button.unreader-cb-chip.is-on,
+.unreader-icon-grid button[aria-pressed="true"],
+.unreader-settings .unreader-lang-switch button.unreader-lang-btn.is-active {
+	background: var(--interactive-accent);
 	color: var(--text-on-accent);
 }
-
-.unreader-cb-chip:hover {
-	border-color: var(--interactive-accent);
+.unreader-icon-query { width: 100%; }
+.unreader-settings.unreader-detail.modal-content > .unreader-icon-query,
+.unreader-settings.unreader-detail.modal-content > .unreader-icon-grid,
+.unreader-settings.unreader-detail.modal-content > .modal-button-container {
+	flex: 0 0 auto;
 }
-
-/* 第四行：移除 */
-.unreader-cb-remove-row {
+.unreader-icon-query { margin-top: 4px; }
+.unreader-icon-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+	max-height: 144px;
+	overflow: auto;
+	margin-block: 8px;
+	gap: 4px;
+}
+.unreader-icon-grid button { min-height: 44px; justify-content: center; }
+.unreader-detail .setting-item.unreader-settings.unreader-limit,
+.unreader-detail .setting-item.unreader-settings.unreader-path {
+	flex-direction: column;
+	align-items: stretch;
+}
+.unreader-detail .setting-item.unreader-settings.unreader-limit > .setting-item-info,
+.unreader-detail .setting-item.unreader-settings.unreader-path > .setting-item-info {
+	flex: 0 0 auto;
+	width: 100%;
+	margin-inline-end: 0;
+}
+.unreader-detail .setting-item.unreader-settings.unreader-limit > .setting-item-control {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(68px, 5.5em) auto;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	max-width: none;
+	flex: 0 0 auto;
+	justify-content: flex-start;
+}
+.unreader-limit input[type="range"], .unreader-limit input[type="number"] {
+	min-width: 0;
+	width: 100%;
+}
+.unreader-limit input[type="range"] { margin: 0; accent-color: var(--interactive-accent); }
+.unreader-limit input[type="number"] { text-align: center; font-variant-numeric: tabular-nums; }
+.unreader-limit .setting-item-control > span {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	white-space: nowrap;
+}
+.unreader-detail .setting-item.unreader-settings.unreader-path > .setting-item-control {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+	gap: 8px;
+	width: 100%;
+	max-width: none;
+	flex: 0 0 auto;
+	justify-content: flex-start;
+}
+.unreader-cache-usage { width: 100%; }
+.unreader-cache-usage-summary {
+	padding-bottom: 2px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+.unreader-cache-usage-row {
 	display: flex;
-	justify-content: flex-end;
-	margin-top: 8px;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding-block: 8px;
+	border-top: 1px solid var(--background-modifier-border);
 }
+.unreader-cache-usage-row:first-of-type { margin-top: 4px; }
+.unreader-cache-usage-copy {
+	display: flex;
+	flex: 1 1 auto;
+	flex-direction: column;
+	min-width: 0;
+	gap: 2px;
+}
+.unreader-cache-usage-name { font-weight: 500; overflow-wrap: anywhere; }
+.unreader-cache-usage-size {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+}
+.unreader-cache-usage-row button { flex: 0 0 auto; min-width: 64px; }
+.unreader-settings .unreader-lang-switch button.unreader-lang-btn {
+	background: transparent;
+	box-shadow: none;
+	padding-inline: 10px;
+}
+.unreader-feedback-item { flex-wrap: wrap; }
+.unreader-feedback-body { flex: 1 1 160px; }
+.unreader-feedback-row { flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; }
 
-/* ---------- 设置页 · 自定义按钮编辑卡 ---------- */
-/* 为什么不用官方 Setting 的横向行：手机窄屏下 `.setting-item` 的 info 列被控件挤到
-   几十像素，中文标题逐字竖排、输入框压到看不见、toggle 又没有文字标签（用户 2026-10-11
-   报障截图）。所以 row 的 render 里清空官方壳自绘这张卡：每行字段都带可见文字标签，
-   窄屏纵向堆叠，宽屏才左右并排。 */
-/* 图标名 / 按钮名称两个输入框（旧版靠 inline style 定宽，已迁到这里；lint 禁静态 style） */
-.unreader-cb-field-icon {
-	width: 110px;
+/* 窄容器：普通行改成「标题在上、控件在下」。带开关 / 页面入口的行保持左右排，
+   否则手机上一个开关独占一整行，既浪费高度又和其余设置页不一致。 */
+@container (max-width: 520px) {
+	.unreader-setting-group .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card),
+	.unreader-detail .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) {
+		flex-direction: column;
+		align-items: stretch;
+	}
+	.unreader-setting-group .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-info,
+	.unreader-detail .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-info {
+		flex: 0 0 auto;
+		align-self: stretch;
+		width: 100%;
+		margin-inline-end: 0;
+	}
+	.unreader-setting-group .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control,
+	.unreader-detail .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control {
+		flex: 0 0 auto;
+		align-self: stretch;
+		justify-content: flex-start;
+		width: 100%;
+		max-width: none;
+	}
+	.unreader-setting-group .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control button:not(.clickable-icon),
+	.unreader-setting-group .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control input,
+	.unreader-setting-group .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control select,
+	.unreader-detail .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control button:not(.clickable-icon),
+	.unreader-detail .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control input,
+	.unreader-detail .setting-item.unreader-settings:not(.mod-toggle):not(.mod-navigable):not(.mod-action):not(.unreader-cb-card) > .setting-item-control select {
+		width: 100%;
+		max-width: 100%;
+	}
+	.unreader-detail > .modal-button-container {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+		width: 100%;
+		margin-top: 12px;
+	}
+	.unreader-detail > .modal-button-container button {
+		width: 100%;
+		margin: 0;
+	}
+	.unreader-feedback-item { flex-wrap: wrap; }
 }
-
-.unreader-cb-field-label {
-	width: 130px;
+@container (max-width: 420px) {
+	.unreader-setting-group .setting-item.unreader-settings.unreader-language {
+		flex-direction: column;
+		align-items: stretch;
+	}
+	.unreader-settings.unreader-language .unreader-lang-switch {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		width: 100%;
+	}
+	.unreader-detail .setting-item.unreader-settings.unreader-cb-card .unreader-cb-chips {
+		flex-basis: 100%;
+		justify-content: flex-start;
+	}
 }
+.is-mobile .unreader-detail button,
+.is-mobile .unreader-setting-group button,
+.is-mobile .unreader-detail input:not([type="range"]),
+.is-mobile .unreader-setting-group input:not([type="range"]) { min-height: 44px; }
+.is-mobile .unreader-grip { display: none; }
+.is-mobile .unreader-setting-group .setting-item,
+.is-mobile .unreader-detail .setting-item { min-height: 52px; }
 
 /* 命令选择器（FuzzySuggestModal）条目右侧的命令 id 附注：弱化、小字 */
 .unreader-command-flair {
@@ -5854,6 +6055,23 @@ body .unreader-root .unreader-podcast-bar {
 	display: none;
 }
 
+/* UNbot's quick composer covers the bottom of these rails. Keep their upper
+   edge in place and let the existing inner scroll areas take the smaller size. */
+:is(body.is-phone, body.is-tablet, body) :is(.unreader-root, .unreader-md-root)
+	:is(.unreader-actions, .unreader-nav-nodes)[data-ur-quick-fit] {
+	max-height: var(--ur-quick-rail-height);
+	translate: 0 var(--ur-quick-rail-shift);
+}
+
+.unreader-actions[data-ur-quick-fit="compact"] > .unreader-actions-trigger {
+	display: none;
+}
+
+[data-ur-quick-fit="hidden"] {
+	visibility: hidden !important;
+	pointer-events: none !important;
+}
+
 /* 极端窄窗/横屏：上下 UI 已经挤到没有一条按钮的空间时，隐藏浮动轨道，
    避免边框和内容以 6~8px 的残余高度继续压住上下元素。 */
 .unreader-root.is-floating-cramped:not(.is-restoring) .unreader-actions,
@@ -6464,6 +6682,744 @@ body.theme-dark .unreader-appearance-panel .unreader-appearance-preset-btn:hover
 .unreader-settings select:focus,
 .unreader-appearance-panel select:focus {
 	box-shadow: var(--ur-focus-ring);
+}
+
+/* ---------- 设置页：UNmemos 同款页内分页与紧凑布局 ---------- */
+/*
+ * 参考 UNmemos 的设置页做法：顶部分类条常驻、各分类都渲染在同一页里，靠
+ * `data-unreader-page` 切换显示，不再进入子页面或弹窗。容器查询用命名容器，
+ * 这样桌面、平板分屏和手机共用一套断点，不受其他弹窗宽度影响。
+ */
+.unreader-settings.unreader-preferences {
+	container: unreader-prefs / inline-size;
+	--unreader-pref-line: var(--background-modifier-border);
+	--unreader-panel-pad: 12px 16px;
+}
+
+/* 顶部分页 */
+.unreader-settings.unreader-preferences .unreader-pref-header,
+.unreader-settings.unreader-preferences .unreader-pref-header > .setting-items,
+.unreader-settings.unreader-preferences .unreader-pref-header .setting-item {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	min-height: 0;
+	display: block;
+	width: 100%;
+}
+.unreader-settings.unreader-preferences .unreader-pref-header {
+	margin-bottom: 10px;
+}
+.unreader-pref-tabs {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	width: 100%;
+	border-bottom: 1px solid var(--unreader-pref-line);
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+.unreader-pref-tabs::-webkit-scrollbar { display: none; }
+.unreader-settings.unreader-preferences .unreader-pref-tabs button {
+	flex: 1 0 auto;
+	height: 40px;
+	margin: 0;
+	padding: 0 10px;
+	border: 0;
+	border-bottom: 2px solid transparent;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-weight: 500;
+	white-space: nowrap;
+}
+.unreader-settings.unreader-preferences .unreader-pref-tabs button:hover {
+	background: var(--background-modifier-hover);
+	border-bottom-color: transparent;
+	color: var(--text-normal);
+}
+.unreader-settings.unreader-preferences .unreader-pref-tabs button[aria-pressed="true"] {
+	border-bottom-color: var(--interactive-accent);
+	color: var(--text-normal);
+	font-weight: 600;
+}
+.unreader-settings.unreader-preferences .unreader-pref-tabs button:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
+}
+
+/* 分类显隐：只认当前页，不需要重建 DOM */
+.unreader-settings.unreader-preferences:not([data-unreader-page="general"]) .unreader-pref-general,
+.unreader-settings.unreader-preferences:not([data-unreader-page="shelf"]) .unreader-pref-shelf,
+.unreader-settings.unreader-preferences:not([data-unreader-page="feeds"]) .unreader-pref-feeds,
+.unreader-settings.unreader-preferences:not([data-unreader-page="data"]) .unreader-pref-data,
+.unreader-settings.unreader-preferences:not([data-unreader-page="more"]) .unreader-pref-more {
+	display: none;
+}
+
+/* 行与分组：照着 UNmemos 的 43px / 手机 50px 密度，长说明不再拉出大片留白 */
+.unreader-settings.unreader-preferences .setting-group { margin-block: 0 16px; }
+.unreader-settings.unreader-preferences .setting-item:not(.unreader-settings-custom) {
+	flex: 0 0 auto;
+	min-height: 43px;
+	padding-block: 6px;
+	gap: 10px;
+	align-items: center;
+}
+.unreader-settings.unreader-preferences .setting-item-heading {
+	min-height: 34px;
+	margin: 0;
+	padding-block: 4px;
+	color: var(--text-muted);
+}
+.unreader-settings.unreader-preferences .setting-item-info {
+	min-width: 0;
+	margin-inline-end: 0;
+	overflow-wrap: anywhere;
+}
+.unreader-settings.unreader-preferences .setting-item-control {
+	min-width: 0;
+	max-width: 100%;
+	flex-wrap: wrap;
+	gap: 6px;
+	justify-content: flex-end;
+}
+.unreader-settings.unreader-preferences .setting-item-description {
+	margin-top: 2px;
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+.unreader-settings.unreader-preferences .setting-item-description:empty { display: none; }
+.unreader-settings.unreader-preferences .setting-item.mod-toggle .setting-item-control {
+	flex: 0 0 auto;
+	width: auto;
+	max-width: none;
+}
+.unreader-settings.unreader-preferences .setting-item-control input,
+.unreader-settings.unreader-preferences .setting-item-control select,
+.unreader-settings.unreader-preferences .setting-item-control button {
+	max-width: 100%;
+}
+.unreader-settings.unreader-preferences .setting-item-control button.unreader-resource-link {
+	padding-inline: 8px;
+}
+
+/* 自定义区块：去掉默认 Setting 行壳，内容自己撑满 */
+.unreader-settings.unreader-preferences .setting-item.unreader-settings-custom {
+	display: block;
+	width: 100%;
+	min-height: 0;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+}
+.unreader-settings.unreader-preferences .setting-item.unreader-settings-custom::before {
+	display: none;
+}
+.unreader-settings.unreader-preferences .unreader-settings-note {
+	padding: 4px 16px 8px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+
+/* 资源行与页面内资源面板（代替资源管理弹窗） */
+.unreader-settings.unreader-preferences .unreader-resource-panel-wrap,
+.unreader-settings.unreader-preferences .unreader-pref-picker,
+.unreader-settings.unreader-preferences .unreader-migration-review,
+.unreader-settings.unreader-preferences .unreader-feedback-block {
+	padding: var(--unreader-panel-pad);
+	border-top: 1px solid var(--background-modifier-border);
+}
+.unreader-settings.unreader-preferences .setting-item.unreader-settings-custom:is(
+	.unreader-pref-picker,
+	.unreader-migration-review,
+	.unreader-resource-panel-wrap,
+	.unreader-button-editor,
+	.unreader-feedback-block,
+	.unreader-cache-usage
+) {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
+	width: 100%;
+}
+.unreader-settings.unreader-preferences .setting-item.unreader-settings-custom.unreader-cache-usage {
+	padding: var(--unreader-panel-pad);
+}
+.unreader-pref-picker,
+.unreader-button-editor,
+.unreader-resource-panel,
+.unreader-migration-review,
+.unreader-feedback-block,
+.unreader-cache-usage {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
+	width: 100%;
+	min-width: 0;
+}
+.unreader-panel-title {
+	color: var(--text-normal);
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+.unreader-panel-desc,
+.unreader-panel-meta,
+.unreader-settings-note,
+.unreader-feedback-intro {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+.unreader-resource-panel .unreader-resource-list {
+	max-height: min(46vh, 420px);
+	margin-top: 0;
+}
+.unreader-settings.unreader-preferences .unreader-resource-row {
+	align-items: flex-start;
+	flex-wrap: wrap;
+	gap: 8px 10px;
+	padding: 9px 10px;
+}
+.unreader-resource-thumb {
+	display: flex;
+	flex: 0 0 42px;
+	align-items: center;
+	justify-content: center;
+	width: 42px;
+	height: 42px;
+	overflow: hidden;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: 10px;
+}
+.unreader-resource-thumb img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+}
+.unreader-settings.unreader-preferences .unreader-resource-info {
+	flex: 1 1 140px;
+}
+.unreader-settings.unreader-preferences .unreader-resource-meta {
+	white-space: normal;
+	overflow-wrap: anywhere;
+	line-height: 1.35;
+}
+.unreader-resource-actions {
+	display: flex;
+	flex: 0 1 auto;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
+	max-width: 100%;
+	margin-inline-start: auto;
+}
+.unreader-settings.unreader-preferences .unreader-resource-actions button {
+	min-height: 30px;
+	padding: 3px 9px;
+	font-size: var(--font-ui-smaller);
+}
+.unreader-resource-empty,
+.unreader-picker-empty,
+.unreader-command-empty,
+.unreader-command-more {
+	padding: 8px 4px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.4;
+}
+
+/* 文件夹选择（页内展开，不再弹 FuzzySuggestModal） */
+.unreader-pref-picker-head,
+.unreader-editor-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.unreader-settings.unreader-preferences .unreader-picker-search,
+.unreader-settings.unreader-preferences .unreader-command-query,
+.unreader-settings.unreader-preferences .unreader-icon-query,
+.unreader-settings.unreader-preferences .unreader-editor-input {
+	width: 100%;
+	max-width: 100%;
+	margin: 0;
+}
+.unreader-picker-list,
+.unreader-command-list {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 190px;
+	overflow-y: auto;
+	padding: 4px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 8px;
+	background: var(--background-primary);
+}
+.unreader-settings.unreader-preferences .unreader-picker-option,
+.unreader-settings.unreader-preferences .unreader-button-editor button.unreader-command-option {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 2px;
+	width: 100%;
+	height: auto;
+	min-height: 38px;
+	margin: 0;
+	padding: 6px 8px;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+	line-height: 1.35;
+	text-align: left;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+.unreader-settings.unreader-preferences .unreader-picker-option:hover,
+.unreader-settings.unreader-preferences .unreader-button-editor button.unreader-command-option:hover,
+.unreader-settings.unreader-preferences .unreader-button-editor button.unreader-command-option.is-active {
+	background: var(--background-modifier-hover);
+	border: 0;
+	color: var(--text-normal);
+}
+.unreader-command-option-name { font-weight: 500; }
+.unreader-command-option-id {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	overflow-wrap: anywhere;
+}
+
+/* 数据目录迁移：预检、文件清单与确认全部留在页面内 */
+.unreader-migration-list {
+	max-height: 160px;
+	margin: 0;
+	padding-inline-start: 20px;
+	overflow-y: auto;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+.unreader-migration-actions,
+.unreader-editor-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
+}
+.unreader-migration-advanced {
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+}
+.unreader-migration-advanced summary { padding-block: 6px; cursor: pointer; }
+.unreader-migration-advanced p { margin: 0 0 8px; line-height: 1.45; }
+
+/* 自定义按钮卡与页内编辑器 */
+.unreader-settings.unreader-preferences .setting-item.unreader-cb-card {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	padding-block: 10px;
+}
+.unreader-settings.unreader-preferences .unreader-cb-card button.unreader-edit-button {
+	display: flex;
+	flex: 1 1 120px;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 8px;
+	min-width: 0;
+	padding-inline: 8px;
+	background: transparent;
+	box-shadow: none;
+}
+.unreader-settings.unreader-preferences .unreader-cb-card button.unreader-edit-button.is-editing {
+	border-color: var(--interactive-accent);
+	color: var(--text-normal);
+}
+.unreader-edit-button span:last-child {
+	display: -webkit-box;
+	min-width: 0;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	text-overflow: ellipsis;
+}
+.unreader-cb-chips {
+	display: flex;
+	flex: 0 0 auto;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+}
+.unreader-settings.unreader-preferences .unreader-cb-chips button.unreader-cb-chip {
+	min-height: 30px;
+	padding: 3px 10px;
+	background: var(--background-secondary);
+	border-color: transparent;
+	box-shadow: none;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+.unreader-settings.unreader-preferences .unreader-cb-chips button.unreader-cb-chip.is-on {
+	background: var(--interactive-accent);
+	border-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+.unreader-settings.unreader-preferences .setting-item.unreader-settings-custom.unreader-button-editor {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: var(--unreader-panel-pad);
+	border-top: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+}
+.unreader-editor-field {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+.unreader-editor-label {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-weight: 600;
+}
+.unreader-command-current {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	min-height: 34px;
+	padding: 6px 9px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--ur-radius-sm);
+	background: var(--background-primary);
+	font-size: var(--font-ui-small);
+}
+.unreader-command-name { color: var(--text-normal); font-weight: 500; }
+.unreader-command-id {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	overflow-wrap: anywhere;
+}
+.unreader-icon-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.unreader-settings.unreader-preferences .unreader-icon-row .unreader-editor-input { flex: 1 1 auto; }
+.unreader-icon-preview {
+	display: inline-flex;
+	flex: 0 0 34px;
+	align-items: center;
+	justify-content: center;
+	width: 34px;
+	height: 34px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--ur-radius-sm);
+	background: var(--background-primary);
+	color: var(--text-normal);
+}
+.unreader-settings.unreader-preferences .unreader-icon-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(38px, 1fr));
+	gap: 4px;
+	max-height: 132px;
+	margin: 0;
+	overflow: auto;
+}
+.unreader-settings.unreader-preferences .unreader-icon-grid button {
+	min-height: 38px;
+	padding: 0;
+	justify-content: center;
+}
+.unreader-settings.unreader-preferences .unreader-icon-grid button[aria-pressed="true"] {
+	background: var(--interactive-accent);
+	border-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+.unreader-editor-order {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+.unreader-editor-order-text {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-variant-numeric: tabular-nums;
+}
+.unreader-editor-order-actions { display: flex; gap: 6px; }
+
+/* 页内确认条：替换确认弹窗，危险操作仍是两步 */
+.unreader-inline-confirm {
+	display: flex;
+	flex: 1 1 100%;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	padding: 8px 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 8px;
+	background: var(--background-secondary);
+}
+.unreader-inline-confirm-text {
+	flex: 1 1 180px;
+	min-width: 0;
+	color: var(--text-normal);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+.unreader-inline-confirm-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.unreader-settings.unreader-preferences .unreader-inline-confirm-actions button {
+	min-height: 32px;
+	padding: 3px 10px;
+	font-size: var(--font-ui-smaller);
+}
+.unreader-row-confirm,
+.unreader-limit-confirm {
+	flex: 1 1 100%;
+	width: 100%;
+	min-width: 0;
+}
+.unreader-row-confirm:empty,
+.unreader-limit-confirm:empty { display: none; }
+.unreader-settings.unreader-preferences .setting-item.unreader-row-confirm-wrap { flex-wrap: wrap; }
+
+/* 数值滑杆：行内自成一块，手机上也给滑杆和数字框留够宽度 */
+.unreader-settings.unreader-preferences .setting-item.unreader-limit {
+	flex-direction: column;
+	align-items: stretch;
+}
+.unreader-settings.unreader-preferences .setting-item.unreader-limit > .setting-item-info,
+.unreader-settings.unreader-preferences .setting-item.unreader-limit > .setting-item-control {
+	flex: 0 0 auto;
+	width: 100%;
+	max-width: none;
+}
+.unreader-settings.unreader-preferences .setting-item.unreader-limit > .setting-item-control {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(68px, 5.5em) auto;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 8px;
+}
+.unreader-limit input[type="range"],
+.unreader-limit input[type="number"] {
+	min-width: 0;
+	width: 100%;
+	margin: 0;
+}
+.unreader-limit input[type="range"] { accent-color: var(--interactive-accent); }
+.unreader-limit input[type="number"] { text-align: center; font-variant-numeric: tabular-nums; }
+.unreader-limit .setting-item-control > span {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	white-space: nowrap;
+}
+
+/* 缓存占用（页内清理确认） */
+.unreader-settings.unreader-preferences .unreader-cache-usage {
+	width: 100%;
+}
+.unreader-cache-usage-summary {
+	padding-bottom: 2px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+.unreader-cache-usage-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding-block: 8px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+.unreader-cache-usage-row.is-confirming {
+	display: block;
+	padding-block: 4px;
+}
+.unreader-cache-usage-copy {
+	display: flex;
+	flex: 1 1 auto;
+	flex-direction: column;
+	min-width: 0;
+	gap: 2px;
+}
+.unreader-cache-usage-name { font-weight: 500; overflow-wrap: anywhere; }
+.unreader-cache-usage-size {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+}
+.unreader-settings.unreader-preferences .unreader-cache-usage-row > button {
+	flex: 0 0 auto;
+	min-width: 64px;
+	min-height: 32px;
+	padding: 3px 10px;
+	font-size: var(--font-ui-small);
+}
+
+/* 语言开关沿用分段控件；激活态用插件自己的 accent */
+.unreader-settings.unreader-preferences .unreader-lang-switch {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 2px;
+	max-width: 100%;
+	padding: 3px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 9px;
+	background: var(--background-secondary);
+}
+.unreader-settings.unreader-preferences .unreader-lang-switch button.unreader-lang-btn {
+	min-height: 32px;
+	margin: 0;
+	padding: 4px 12px;
+	border: none;
+	border-radius: 6px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-weight: 600;
+}
+.unreader-settings.unreader-preferences .unreader-lang-switch button.unreader-lang-btn:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+.unreader-settings.unreader-preferences .unreader-lang-switch button.unreader-lang-btn.is-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+/* Obsidian 窄容器规则（@container ≤400px）给 .setting-item-control 下所有 button 写了
+   width:100%，分段开关里的按钮不能吃这个：宽度交回内容，避免被撑开或竖排错位。 */
+.unreader-settings.unreader-preferences .setting-item .unreader-lang-switch button.unreader-lang-btn {
+	width: auto;
+	max-width: none;
+	flex: 0 0 auto;
+}
+/* 窄容器下开关变三栏等分网格时，按钮铺满各自栏位 */
+@container (max-width: 420px) {
+	.unreader-settings.unreader-preferences .setting-item.unreader-language .unreader-lang-switch {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		width: 100%;
+	}
+	.unreader-settings.unreader-preferences .setting-item.unreader-language .unreader-lang-switch button.unreader-lang-btn {
+		width: 100%;
+		flex: initial;
+	}
+}
+
+/* 帮助与反馈 */
+.unreader-settings.unreader-preferences .unreader-feedback-intro { margin: 0; }
+.unreader-settings.unreader-preferences .unreader-feedback-item,
+.unreader-settings.unreader-preferences .unreader-feedback-row {
+	flex-wrap: wrap;
+}
+.unreader-settings.unreader-preferences .unreader-feedback-body { flex: 1 1 160px; }
+.unreader-settings.unreader-preferences .unreader-feedback-row {
+	gap: 4px 12px;
+	justify-content: space-between;
+}
+.unreader-settings-version {
+	margin-top: 2px;
+	color: var(--text-faint);
+	font-size: var(--font-ui-smaller);
+}
+
+/* 手机和窄分屏：照着 UNmemos 的行内换行规则，标签占左、控件自然折到下一行 */
+@container unreader-prefs (max-width: 520px) {
+	.unreader-settings.unreader-preferences .setting-item:not(.unreader-settings-custom) {
+		flex-flow: row wrap;
+	}
+	.unreader-settings.unreader-preferences .setting-item-info {
+		flex: 1 1 0;
+		min-width: min(100%, 6em);
+	}
+	.unreader-settings.unreader-preferences .setting-item-control {
+		flex: 0 1 auto;
+		margin-inline-start: auto;
+	}
+	.unreader-settings.unreader-preferences .unreader-pref-tabs button {
+		padding-inline: 7px;
+	}
+	.unreader-settings.unreader-preferences .unreader-resource-actions {
+		flex-basis: 100%;
+		justify-content: flex-start;
+		margin-inline-start: 0;
+	}
+}
+@container unreader-prefs (max-width: 360px) {
+	.unreader-settings.unreader-preferences .unreader-lang-switch {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		width: 100%;
+	}
+	.unreader-settings.unreader-preferences .unreader-lang-switch button.unreader-lang-btn {
+		min-width: 0;
+		padding-inline: 6px;
+	}
+	.unreader-settings.unreader-preferences .setting-item.unreader-limit > .setting-item-control {
+		grid-template-columns: minmax(0, 1fr) 64px auto;
+	}
+}
+.is-mobile .unreader-settings.unreader-preferences .setting-item:not(.unreader-settings-custom) {
+	min-height: 50px;
+}
+.is-mobile .unreader-settings.unreader-preferences .unreader-pref-tabs button {
+	min-height: 46px;
+}
+.is-mobile .unreader-settings.unreader-preferences button,
+.is-mobile .unreader-settings.unreader-preferences input:not([type="range"]) {
+	min-height: 40px;
+}
+.is-mobile .unreader-settings.unreader-preferences .unreader-cb-chips button,
+.is-mobile .unreader-settings.unreader-preferences .unreader-inline-confirm-actions button,
+.is-mobile .unreader-settings.unreader-preferences .unreader-resource-actions button,
+.is-mobile .unreader-settings.unreader-preferences .unreader-cache-usage-row > button {
+	min-height: 38px;
+}
+.is-mobile .unreader-settings.unreader-preferences .unreader-grip {
+	display: none;
+}
+.is-mobile .unreader-settings.unreader-preferences .unreader-cb-chips {
+	flex-basis: 100%;
+	justify-content: flex-start;
+}
+.theme-dark .unreader-settings.unreader-preferences .unreader-command-list,
+.theme-dark .unreader-settings.unreader-preferences .unreader-pref-picker .unreader-picker-list,
+.theme-dark .unreader-settings.unreader-preferences .unreader-resource-panel .unreader-resource-list {
+	background: var(--background-primary);
 }
 
 /* 搜索面板里的结果行：悬停淡染，命中高亮保留（它是「文字被找到」的语义色） */
@@ -9512,6 +10468,15 @@ body.is-tablet .unreader-card-action {
 	box-sizing: border-box;
 }
 
+/* Markdown 选区工具挂在左轨内。键盘动画时宿主可能仍然满高，
+   用已有的实际遮挡量裁短并居中轨道，不再让底部按钮沉到键盘下。 */
+body:is(.is-phone, .is-tablet) .unreader-md-root:not(.unreader-pdf-chrome) .unreader-actions.is-selection-mode {
+	--ur-rail-top: max(48px, var(--ur-top-inset, 0px));
+	--ur-rail-bottom: max(48px, var(--ur-kb-inset, 0px), var(--ur-bottom-inset, 0px));
+	max-height: max(0px, calc(100% - var(--ur-rail-top) - var(--ur-rail-bottom)));
+	top: calc((100% + var(--ur-rail-top) - var(--ur-rail-bottom)) / 2);
+}
+
 /* chrome-hidden 的收边规则特异性很高，选区模式逐项加上同一组排除条件再胜出；
    这只是临时展开，不移除 chrome-hidden / chrome-revealed 类。 */
 .unreader-root.chrome-hidden:not(.is-restoring) .unreader-actions:not(.is-pinned):not(.is-expanded):not(.is-panel-open):not(:hover):not(:focus-within).is-selection-mode,
@@ -10087,9 +11052,7 @@ body .unreader-floating-panel :is(.unreader-nav-row, .unreader-selbar-ai-item):h
 /* Obsidian 的复选框皮肤会用 ::after 画对号；此处只保留 ::before 的滑块。 */
 .unreader-ai-panel input.unreader-ai-routing-switch::after,
 .unreader-ai-panel input.unreader-ai-routing-switch:checked::after { content:none; display:none; mask:none; -webkit-mask:none; background:none; }
-.unreader-ai-panel select.unreader-ai-routing-session { flex:0 0 auto; width:auto; min-width:100px; max-width:45%; height:32px; margin:0; padding:0 26px 0 10px; border:1px solid var(--background-modifier-border); border-radius:8px; background-color:transparent; color:var(--text-normal); font-size:var(--font-ui-small); box-shadow:none; cursor:pointer; }
-.unreader-ai-panel select.unreader-ai-routing-session:hover { background-color:var(--background-modifier-hover); }
-.unreader-ai-panel :is(.unreader-ai-routing-switch,.unreader-ai-routing-session):focus-visible { outline:2px solid var(--interactive-accent); outline-offset:3px; }
+.unreader-ai-panel .unreader-ai-routing-switch:focus-visible { outline:2px solid var(--interactive-accent); outline-offset:3px; }
 @media (prefers-reduced-motion:reduce) { .unreader-ai-panel input.unreader-ai-routing-switch, .unreader-ai-panel input.unreader-ai-routing-switch::before { transition:none; } }
 
 /* 正文批注图标 → 同族悬停预览（UNmemos / UNagent 共用的 referencePreview 骨架）。 */
@@ -10451,56 +11414,11 @@ body .unreader-pdf-chrome.unreader-md-root .unreader-actions {
 	margin-bottom: var(--ur-pdf-page-gap, 10px);
 }
 
-/* 划词外框只描边：外框负责可见性，内部不填充（owner 2026-12-03 定稿）。
-   下面几条把原生 ::selection / CodeMirror 选区底色在 UNreader 阅读宿主内收成
-   透明；作用域只落在插件自己加类的宿主，库内其他编辑器与视图保持原生蓝紫色。 */
-.unreader-md-view .markdown-reading-view ::selection,
-.unreader-md-view .markdown-preview-view ::selection,
-.unreader-md-view .cm-editor ::selection,
-.unreader-pdf-enhanced .textLayer ::selection,
-.unreader-pdf-enhanced .textLayer::selection {
-	background-color: transparent !important;
-	background-image: none !important;
-}
-
-.unreader-md-view .cm-editor .cm-selectionBackground,
-.unreader-md-view .cm-editor .cm-selectionLayer .cm-selectionBackground {
-	background: transparent !important;
-	background-color: transparent !important;
-	background-image: none !important;
-}
-
-.unreader-selection-outline-layer {
-	position: fixed;
-	inset: 0;
-	z-index: 17;
-	pointer-events: none;
-	overflow: hidden;
-}
-
-.unreader-selection-outline {
-	position: absolute;
-	box-sizing: border-box;
-	border: 1.5px dashed var(--ur-selection-accent, var(--interactive-accent, #4c6ef5));
-	border-radius: 6px;
-	background-color: transparent !important;
-	background-image: none !important;
-	pointer-events: none;
-}
-
 .unreader-comment-body {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 	max-height: 55vh;
 	overflow: auto;
-}
-
-mark.unreader-commented-highlight {
-	position: relative;
-	--ur-comment-marker-right: auto;
-	/* 点击盒整体退到高亮上边线之外；14px 图标在 24px 盒里左右各余 5px，
-	   因此左锚点再内收 5px，图标右缘就能与高亮右缘重合。 */
-	--ur-comment-marker-shift: calc(-100% + 5px);
 }
 
 .unreader-marker-debug-line {

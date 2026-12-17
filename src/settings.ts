@@ -1,65 +1,136 @@
-import { PluginSettingTab, App, Setting, Notice, FuzzySuggestModal, TFolder, ButtonComponent } from "obsidian";
-import type { SettingDefinitionGroup, SettingDefinitionItem } from "obsidian";
+import { PluginSettingTab, App, Setting, Notice, TFolder, TFile, setIcon } from "obsidian";
+import type { SettingDefinition, SettingDefinitionGroup, SettingDefinitionItem } from "obsidian";
 import type UNreaderPlugin from "./main";
 import type { CustomButton } from "./types";
 import * as debugLog from "./core/debugLog";
 import { saveDebugReportToVault } from "./core/debugReport";
 import qqChannelQr from "./assets/qq-channel-qr.jpg";
 import { DATA_DIR_NAME, DEFAULT_ROOT, UNREADER_ROOT, dataRootOf, normalizeDataFolder } from "./core/paths";
-import { SUPPORTED_BOOK_FORMATS } from "./core/bookService";
+import { ICON_CHOICES, inlineConfirm, label, limitRow, usageRow } from "./ui/settingsControls";
 import { READABLE_FORMATS, normalizeDisabledFormats } from "./core/readableFormats";
 import { excludedFolderKey, normalizeExcludedFolder } from "./core/bookExclusions";
-import type { SharedResourceKind } from "./core/resourceStore";
+import type { SharedResource, SharedResourceKind } from "./core/resourceStore";
 import type { LibraryMigrationPlan } from "./core/libraryMigration";
 import { openExternalLink } from "./core/externalLink";
-import { t, tf, getLang, resolveLang, normalizeLangPref, detectAppLocale, type LangPref } from "./core/i18n";
-import { UnreaderModal } from "./ui/modalSkin";
+import { t, tf, getLang, normalizeLangPref, type LangPref } from "./core/i18n";
 
 /** 反馈渠道（与 UNmemos 同一套联系方式） */
 const FEEDBACK_EMAIL = "2414942469@qq.com";
 const QQ_CHANNEL_URL = "https://pd.qq.com/s/9etkz9gqz?b=5";
 const BILIBILI_URL = "https://space.bilibili.com/1640219370";
 
-/** 设置页的单一事实来源。1.13+ 的声明式 API 与 <=1.12 的本地渲染器都消费它，
- *  设置项的名称 / 描述 / 行为因此只维护一处，不会随两条渲染路径漂移。
- *  · row：一条标准 Setting 行（名称 + 描述 + render 里挂控件）；
- *  · custom：整块自定义 DOM（反馈卡），声明式下会清空官方给的 Setting 壳。
- */
-type UNreaderSettingBlock =
-	| { kind: "heading"; name: string }
-	| { kind: "row"; name: string; desc?: string; render?: (setting: Setting) => void }
-	| { kind: "custom"; name: string; render: (root: HTMLElement) => void };
+type PageId = "general" | "shelf" | "feeds" | "data" | "more";
 
-/** `SliderComponent.setDynamicTooltip()` 自 1.13 起废弃 —— 官方说法是「滑块当前值改为
- *  常显」。但本插件 `manifest.minAppVersion` 是 **1.7.2**：在 1.7–1.12 上「拖动时看到
- *  当前值」只有这一条路，删掉就是旧版本上的可见退化。所以保留调用，只是按结构类型取用，
- *  别让它一直挂在废弃清单里。 */
-function keepSliderValueTooltip<T extends object>(slider: T): T {
-	(slider as { setDynamicTooltip?: () => unknown }).setDynamicTooltip?.();
-	return slider;
+const PAGE_ORDER: PageId[] = ["general", "shelf", "feeds", "data", "more"];
+const TAB_LABELS: Record<PageId, readonly [string, string]> = {
+	general: ["通用", "General"],
+	shelf: ["书架", "Shelf"],
+	feeds: ["订阅", "Feeds"],
+	data: ["数据", "Data"],
+	more: ["更多", "More"],
+};
+
+type Section = { kind: "section"; page: PageId; title: string };
+type Row = {
+	kind: "setting";
+	name: string;
+	desc?: string;
+	visible?: () => boolean;
+	render: (setting: Setting) => void;
+} | {
+	kind: "custom";
+	name: string;
+	desc?: string;
+	visible?: () => boolean;
+	render: (root: HTMLElement) => void;
+};
+type RowsItem = Section | Row;
+
+interface ManagedResource extends SharedResource {
+	usedBy: number;
 }
 
-/** `ButtonComponent.setWarning()` 自 1.13 起废弃，官方替代是 `setDestructive()`；
- *  而 `setDestructive()` 在 1.7–1.12 的运行时里**不存在**，直接换过去会把旧版本点崩。
- *  所以两条路都留着：新版本走官方推荐，旧版本走原 API，视觉结果一致（破坏性按钮配色）。 */
-function markDestructive(button: ButtonComponent): ButtonComponent {
-	const compat = button as unknown as { setDestructive?: () => unknown; setWarning?: () => unknown };
-	if (compat.setDestructive) compat.setDestructive();
-	else compat.setWarning?.();
-	return button;
+interface ButtonEditorState {
+	originalId: string | null;
+	draft: CustomButton;
+	target: number;
 }
 
-/** 破坏性按钮配色的**裸 `<button>`** 版本：自绘卡片里没有 ButtonComponent 可用
- *  （ButtonComponent.setDestructive 只改自己的类），所以按官方语义类 `mod-warning`
- *  直接挂 class —— 两条渲染路径（≤1.12 / 1.13+）拿到的都是同一个 DOM，效果一致。 */
-function markDestructiveSettingButton(el: HTMLElement): void {
-	el.addClass("mod-warning");
+interface CommandPick {
+	id: string;
+	name: string;
+}
+
+interface MigrationReview {
+	next: string | null;
+	plan: LibraryMigrationPlan;
+}
+
+interface FolderChoice {
+	path: string | null;
+	label: string;
+	search: string;
+}
+
+const DAILY_COMMAND_IDS = [
+	"open-reader", "open-book", "toggle-toc", "toggle-annotations", "toggle-bookshelf",
+	"toggle-feeds", "add-bookmark", "translate-selection", "toggle-appearance",
+	"toggle-full-immersion", "toggle-md-immersion",
+];
+const MANAGEMENT_COMMAND_IDS = ["open-next-unread-feed", "refresh-feeds", "add-feed"];
+const DIAGNOSTIC_COMMAND_IDS = ["snapshot-neighbor-ui", "export-debug-log"];
+
+function commandOrder(id: string): number {
+	if (!id.startsWith("unreader:")) return 100;
+	const shortId = id.slice("unreader:".length);
+	const dailyIndex = DAILY_COMMAND_IDS.indexOf(shortId);
+	if (dailyIndex >= 0) return dailyIndex;
+	if (shortId.startsWith("highlight-selection-")) return DAILY_COMMAND_IDS.indexOf("translate-selection") + 0.5;
+	const managementIndex = MANAGEMENT_COMMAND_IDS.indexOf(shortId);
+	if (managementIndex >= 0) return 20 + managementIndex;
+	const diagnosticsIndex = DIAGNOSTIC_COMMAND_IDS.indexOf(shortId);
+	if (diagnosticsIndex >= 0) return 30 + diagnosticsIndex;
+	return 40;
+}
+
+function listAppCommands(app: App): CommandPick[] {
+	const cmds = (app as unknown as {
+		commands?: {
+			listCommands?: () => Array<{ id: string; name: string }>;
+			commands?: Record<string, { name?: string }>;
+		};
+	}).commands;
+	try {
+		if (typeof cmds?.listCommands === "function") {
+			return cmds.listCommands().map(c => ({ id: c.id, name: c.name ?? c.id }));
+		}
+	} catch { /* 退回字典 */ }
+	return Object.entries(cmds?.commands ?? {}).map(([id, c]) => ({ id, name: c?.name ?? id }));
+}
+
+function bindableCommands(app: App, existing: CustomButton[], editingId: string | null): CommandPick[] {
+	const excluded = new Set(existing.filter(button => button.id !== editingId).map(button => button.commandId));
+	return listAppCommands(app)
+		.filter(command => command.id && command.name && !excluded.has(command.id))
+		.sort((a, b) =>
+			commandOrder(a.id) - commandOrder(b.id)
+			|| a.name.localeCompare(b.name, getLang() === "zh" ? "zh-Hans-CN" : "en"));
 }
 
 export class UNreaderSettingTab extends PluginSettingTab {
 	private plugin: UNreaderPlugin;
 	/** 见 `renderSettings()` 的声明式分支：`update()` 重入保险。 */
 	private declarativeRefreshing = false;
+	private selected: PageId = "general";
+	private positions = new Map<PageId, number>();
+	private tabButtons = new Map<PageId, HTMLButtonElement>();
+	private initialFormats?: string[];
+	private editingButton: ButtonEditorState | null = null;
+	private folderPicker: "excluded" | "data" | null = null;
+	private migrationReview: MigrationReview | null = null;
+	private migrationBusy = false;
+	private resourceOpen: SharedResourceKind | null = null;
+	private resourcePanelSeq = 0;
 
 	constructor(app: App, plugin: UNreaderPlugin) {
 		super(app, plugin);
@@ -70,518 +141,1096 @@ export class UNreaderSettingTab extends PluginSettingTab {
 		this.renderSettings();
 	}
 
-	/** 1.13+ 的声明式入口。官方在它返回非空数组时**不再调用** `display()`；
-	 *  <=1.12 的基类不认识这个方法，也不会读它。 */
-	getSettingDefinitions(): SettingDefinitionItem[] {
-		const groups: SettingDefinitionGroup[] = [];
-		for (const block of this.settingBlocks()) {
-			if (block.kind === "heading") {
-				groups.push({ type: "group", heading: block.name, items: [] });
-				continue;
-			}
-			const group = groups[groups.length - 1];
-			if (!group) continue; // 定义表以 heading 开头；这里只是类型兜底
-			const items = (group.items ??= []);
-			if (block.kind === "custom") {
-				items.push({
-					name: block.name,
-					render: setting => {
-						// 自定义区块整行重绘：先清空官方给的 Setting 壳，再交给同一份
-						// 渲染函数；`unreader-settings-custom` 负责去掉 setting-item
-						// 的横向排布（见 styles.css）。
-						setting.settingEl.empty();
-						setting.settingEl.addClass("unreader-settings", "unreader-settings-custom");
-						block.render(setting.settingEl);
-					},
-				});
-				continue;
-			}
-			items.push({
-				name: block.name,
-				...(block.desc ? { desc: block.desc } : {}),
-				render: setting => {
-					setting.settingEl.addClass("unreader-settings");
-					block.render?.(setting);
-				},
-			});
-		}
-		return groups;
+	private pageClass(page: PageId): string {
+		return "unreader-pref-" + page;
 	}
 
-	/** 设置页重绘的唯一入口（display 与各设置项的 onChange 都会调它）：
-	 *  1.13+ 的 DOM 归官方声明式渲染管，这里只能请求 `update()` 重算定义；
-	 *  <=1.12 没有 `update()`，走本地命令式渲染器。 */
-	private renderSettings(): void {
-		if (this.usesDeclarativeSettings()) {
-			// 重入闸门：官方契约是 `update()` 只重算定义表并重绘，但它内部**若**再走回
-			// `display()`，没有这道闸就是 display → update → display 的无限递归
-			// （设置页直接卡死）。见 test:settings 的 C11（去掉闸门必 RangeError）。
-			if (this.declarativeRefreshing) return;
-			this.declarativeRefreshing = true;
-			try {
-				(this as unknown as { update?: () => void }).update?.();
-			} finally {
-				this.declarativeRefreshing = false;
+	private pageLabel(page: PageId): string {
+		return TAB_LABELS[page][getLang() === "zh" ? 0 : 1];
+	}
+
+	/** 声明式定义（1.13+）：搜索索引与当前页共用同一份行模型，不拆子页。 */
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		const items: SettingDefinitionItem[] = [{
+			type: "group",
+			cls: "unreader-pref-header",
+			items: [{
+				name: this.plugin.manifest.name,
+				searchable: false,
+				render: (setting) => {
+					setting.settingEl.empty();
+					setting.settingEl.addClass("unreader-pref-nav-row");
+					this.navigation(setting.settingEl);
+				},
+			}],
+		}];
+		let group: SettingDefinitionGroup | undefined;
+		for (const row of this.rows()) {
+			if (row.kind === "section") {
+				group = { type: "group", heading: row.title, cls: this.pageClass(row.page), items: [] };
+				items.push(group);
+				continue;
 			}
+			group?.items?.push(this.definition(row));
+		}
+		return items;
+	}
+
+	private definition(row: Row): SettingDefinition {
+		return {
+			name: row.name,
+			...(row.desc ? { desc: row.desc } : {}),
+			...(row.visible ? { visible: row.visible } : {}),
+			render: (setting: Setting): void => this.paint(setting, row),
+		};
+	}
+
+	private paint(setting: Setting, row: Row): void {
+		setting.settingEl.addClass("unreader-settings");
+		if (row.desc) setting.setDesc(row.desc);
+		if (row.kind === "custom") {
+			setting.settingEl.empty();
+			setting.settingEl.addClass("unreader-settings-custom");
+			row.render(setting.settingEl);
 			return;
 		}
-		const { containerEl } = this;
-		containerEl.empty();
-		containerEl.addClass("unreader-settings");
-		for (const block of this.settingBlocks()) {
-			if (block.kind === "heading") {
-				new Setting(containerEl).setName(block.name).setHeading();
-				continue;
-			}
-			if (block.kind === "custom") {
-				block.render(containerEl);
-				continue;
-			}
-			const setting = new Setting(containerEl).setName(block.name);
-			if (block.desc) setting.setDesc(block.desc);
-			// 两条渲染路径统一挂同一个容器类：styles.css 的按钮 / 下拉皮肤靠它
-			// 命中，而官方声明式容器上没有我们的类可挂。
-			setting.settingEl.addClass("unreader-settings");
-			block.render?.(setting);
-		}
+		row.render(setting);
 	}
 
-	/** 运行时能力探针：`update()` 是 1.13 起才有的 PluginSettingTab 成员。 */
-	private usesDeclarativeSettings(): boolean {
-		return typeof (this as unknown as { update?: unknown }).update === "function";
+	private isVisible(row: Row): boolean {
+		return row.visible ? row.visible() : true;
 	}
 
-	/** 定义表的唯一来源（见文件顶部的 UNreaderSettingBlock 说明）。 */
-	private settingBlocks(): UNreaderSettingBlock[] {
-		const blocks: UNreaderSettingBlock[] = [];
-		const heading = (name: string): void => {
-			blocks.push({ kind: "heading", name });
-		};
-		const row = (name: string, desc?: string, render?: (setting: Setting) => void): void => {
-			blocks.push({ kind: "row", name, desc, render });
-		};
-
-		// 说明：所有阅读外观（字体/排版/主题/颜色/背景图/玻璃/预设……）
-		// 均可在阅读界面右上角的「阅读外观」面板中实时调节，不再在设置页重复。
-		// 设置页只保留阅读界面无法调整的全局项；沉浸模式（功能轨按钮）与
-		// 标注钉住（标注面板钉住按钮）同理，只在书页内设置。
-
-		// 界面语言放最前面：它是「其余所有文案」的开关，用户改语言后本页要整页
-		// 重画，放在页首才不会让人误以为下半页没跟着变。
-		heading(t("secGeneral"));
-		blocks.push({
-			kind: "custom",
-			name: t("langLabel"),
-			render: root => this.renderLanguageSwitch(root),
+	/** 顶部页内分页：和 UNmemos 一样，切换分类不再打开子页面或弹窗。 */
+	private navigation(host: HTMLElement): void {
+		const root = this.containerEl;
+		root.addClass("unreader-settings", "unreader-preferences");
+		root.dataset.unreaderPage = this.selected;
+		this.tabButtons.clear();
+		const nav = host.createEl("nav", {
+			cls: "unreader-pref-tabs",
+			attr: { role: "tablist", "aria-label": this.plugin.manifest.name },
 		});
-
-		heading(t("secData"));
-
-		const dataLabel = this.dataFolderLabel();
-		row(
-			t("dataFolderName"),
-			tf("dataFolderDesc", { root: DEFAULT_ROOT, data: DATA_DIR_NAME, label: dataLabel }),
-			setting => {
-				setting.addText(input => {
-					input.setValue(dataLabel);
-					input.inputEl.readOnly = true;
-					input.inputEl.addClass("unreader-materials-folder-input");
-				});
-				setting.addButton(button =>
-					button.setButtonText(t("dataFolderPick")).onClick(() => {
-						new DataFolderModal(this.app, path => {
-							void this.chooseDataFolder(path);
-						}).open();
-					}),
-				);
-				if (this.plugin.settings.dataFolder) {
-					setting.addButton(button =>
-						button.setButtonText(t("dataFolderUseDefault")).onClick(() => void this.chooseDataFolder(null)),
-					);
-				}
-			},
-		);
-
-		// ── 自定义按钮（命令 → 按钮）──
-		// 同一区块里动态行数会被 test:settings 的「声明式/命令式逐字一致」冒烟覆盖：
-		// 所有行都走 row()，且数量只依赖 settings.customButtons（同一定义表喂两条路径）。
-		heading(t("secCustomButtons"));
-
-		row(
-			t("customButtonAddName"),
-			t("customButtonAddDesc"),
-			setting => {
-				setting.addButton(button =>
-					button
-						.setButtonText(t("customButtonAdd"))
-						.setCta()
-						.onClick(() => {
-							new CommandPickerModal(this.app, this.plugin.settings.customButtons, picked => {
-								void this.addCustomButton(picked);
-							}).open();
-						}),
-				);
-			},
-		);
-
-		// 渲染层再兜一道：探针/极端脏数据可能绕过 loadSettingsData 的收口，
-		// 使 customButtons 为 undefined（同 bookshelfExcludedFolders 的 ?? [] 口径）。
-		const customButtons = Array.isArray(this.plugin.settings.customButtons)
-			? this.plugin.settings.customButtons
-			: [];
-		for (const btn of customButtons) {
-			this.customButtonRows(blocks, btn);
-		}
-
-		// ── 阅读格式管理（2026-10-16）────────────────────────────
-		// 每个格式一枚开关：某种格式的阅读功能受损时单独关掉它，不拖累其他格式。
-		// 关掉的效果分三层——书籍类不再注册扩展名（onload，需重载生效）+ 书架过滤
-		// + 打开链路隔离墙；md 不启动叠加层；rss 入口全拒。细节与硬约束见
-		// core/readableFormats.ts 文件头。
-		heading(t("secFormatManager"));
-
-		row(t("fmtManagerName"), t("fmtManagerDesc"));
-
-		const disabledFormats = normalizeDisabledFormats(this.plugin.settings.disabledFormats);
-		for (const fmt of READABLE_FORMATS) {
-			const enabled = !disabledFormats.includes(fmt.id);
-			row(
-				t(fmt.nameKey),
-				t(fmt.descKey),
-				setting => {
-					setting.addToggle(toggle =>
-						toggle.setValue(enabled).onChange(value => {
-							// 同一页面上的其他格式可能已经被改过。不能用渲染时捕获的旧数组，
-							// 否则连续切换时后一次会覆盖前一次；每次都从当前设置读最新值。
-							const current = normalizeDisabledFormats(this.plugin.settings.disabledFormats);
-							const next = value
-								? current.filter(id => id !== fmt.id)
-								: [...current, fmt.id];
-							this.plugin.settings.disabledFormats = normalizeDisabledFormats(next);
-							void this.plugin.persistData();
-							// 关的那一刻必须说清「要重载才完全生效」——否则用户会以为
-							// 双击行为立刻变了（扩展名注册只发生在 onload）。
-							if (fmt.id === "pdf") this.plugin.pdfReading?.settingsChanged();
-							else if (!value) new Notice(tf("fmtOffReload", { name: t(fmt.nameKey) }));
-						}),
-					);
+		PAGE_ORDER.forEach((page, index) => {
+			const button = nav.createEl("button", {
+				text: this.pageLabel(page),
+				attr: {
+					type: "button",
+					"data-page": page,
+					"aria-pressed": String(this.selected === page),
 				},
-			);
+			});
+			button.addEventListener("click", () => this.selectPage(page));
+			button.addEventListener("keydown", (event) => {
+				if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+				event.preventDefault();
+				const next = event.key === "Home" ? 0
+					: event.key === "End" ? PAGE_ORDER.length - 1
+						: (index + (event.key === "ArrowRight" ? 1 : -1) + PAGE_ORDER.length) % PAGE_ORDER.length;
+				const target = PAGE_ORDER[next]!;
+				this.selectPage(target);
+				this.tabButtons.get(target)?.focus();
+			});
+			this.tabButtons.set(page, button);
+		});
+	}
+
+	private selectPage(page: PageId): void {
+		if (page === this.selected) return;
+		const root = this.containerEl;
+		this.positions.set(this.selected, root.scrollTop ?? 0);
+		this.selected = page;
+		root.dataset.unreaderPage = page;
+		for (const [id, button] of this.tabButtons) {
+			button.setAttribute("aria-pressed", String(id === page));
 		}
+		root.scrollTop = this.positions.get(page) ?? 0;
+	}
 
-		// ── 书架（书籍管理侧边栏）──
-		// 这一栏管的是「哪些文件算书」的两条边界：**格式**（书架白名单四种，见
-		// bookService.SUPPORTED_BOOK_FORMATS）与**位置**（排除文件夹，默认跟随官方
-		// 「排除文件」）。两者都只影响列表 —— 被排除的书照常能打开，进度 / 标注 /
-		// 置顶一个字都不动，所以这里没有迁移面、也没有数据风险。
-		heading(t("shelfSecTitle"));
+	/** 设置搜索跳到被隐藏的页内分类时，先把对应分类亮出来，再交给官方滚动定位。 */
+	getElementForDefinition(def: SettingDefinitionItem): HTMLElement | undefined {
+		const parent = PluginSettingTab.prototype as unknown as {
+			getElementForDefinition?: (this: PluginSettingTab, item: SettingDefinitionItem) => HTMLElement | undefined;
+		};
+		const target = parent.getElementForDefinition?.call(this, def);
+		if (target?.closest) {
+			for (const page of PAGE_ORDER) {
+				if (target.closest("." + this.pageClass(page))) {
+					this.selectPage(page);
+					break;
+				}
+			}
+		}
+		return target;
+	}
 
-		row(
-			t("shelfFormatsName"),
-			tf("shelfFormatsDesc", { formats: SUPPORTED_BOOK_FORMATS.join(" / ") }),
-		);
+	/** 刷新当前设置页：保留所在分类与滚动位置。 */
+	private renderSettings(): void {
+		if (this.declarativeRefreshing) return;
+		const top = this.containerEl?.scrollTop ?? 0;
+		const update = (this as unknown as { update?: () => void }).update;
+		if (update) {
+			this.declarativeRefreshing = true;
+			try { update.call(this); } finally { this.declarativeRefreshing = false; }
+		} else {
+			this.renderRows();
+		}
+		if (this.containerEl) this.containerEl.scrollTop = top;
+	}
 
-		const followObsidian = this.plugin.settings.bookshelfFollowObsidianExclusions !== false;
-		row(
-			t("shelfFollowObsidianName"),
-			tf("shelfFollowObsidianDesc", { count: this.obsidianExclusionCount() }),
-			setting => {
-				setting.addToggle(toggle =>
-					toggle
-						.setValue(followObsidian)
-						.onChange(value => {
-							this.plugin.settings.bookshelfFollowObsidianExclusions = value;
-							void this.saveBookshelfExclusions();
-						}),
-				);
-			},
-		);
+	/** ≤1.12 的命令式回退：数据、分组和顶部导航与声明式共用同一份 rows()。 */
+	private renderRows(): void {
+		const root = this.containerEl;
+		root.empty();
+		root.addClass("unreader-settings", "unreader-preferences");
+		const header = root.createDiv({ cls: "unreader-pref-header" });
+		this.navigation(header);
+		let group: HTMLElement = header;
+		for (const row of this.rows()) {
+			if (row.kind === "section") {
+				group = root.createDiv({ cls: this.pageClass(row.page) });
+				new Setting(group).setName(row.title).setHeading();
+				continue;
+			}
+			if (!this.isVisible(row)) continue;
+			const setting = new Setting(group).setName(row.name);
+			if (row.desc) setting.setDesc(row.desc);
+			this.paint(setting, row);
+		}
+		if (this.containerEl) {
+			this.containerEl.dataset.unreaderPage = this.selected;
+		}
+	}
 
-		const excludedFolders = this.plugin.settings.bookshelfExcludedFolders ?? [];
-		row(
-			t("shelfExtraExcludeName"),
-			excludedFolders.length
-				? t("shelfExtraExcludeSome")
-				: t("shelfExtraExcludeNone"),
-			setting => {
-				setting.addButton(button =>
-					button
-						.setButtonText(t("shelfExcludeAddFolder"))
-						.setCta()
-						.onClick(() => {
-							new ExcludedFolderModal(this.app, new Set(excludedFolders.map(excludedFolderKey)), path => {
-								void this.saveBookshelfExclusions([...excludedFolders, path]);
-							}).open();
-						}),
-				);
-			},
-		);
+	private rows(): RowsItem[] {
+		const items: RowsItem[] = [];
+		const section = (page: PageId, title: string): void => { items.push({ kind: "section", page, title }); };
+		const setting = (
+			name: string,
+			render: (setting: Setting) => void,
+			desc?: string,
+			visible?: () => boolean,
+		): void => { items.push({ kind: "setting", name, render, desc, visible }); };
+		const custom = (name: string, render: (root: HTMLElement) => void, desc?: string): void => {
+			items.push({ kind: "custom", name, render, desc });
+		};
+		const settings = this.plugin.settings;
+		const rssDisabled = (): boolean => normalizeDisabledFormats(settings.disabledFormats).includes("rss");
 
-		for (const folder of excludedFolders) {
-			row(folder, undefined, setting => {
-				setting.addButton(button =>
-					button
-						.setButtonText(t("shelfExcludeRemoveFolder"))
-						.onClick(() => {
-							void this.saveBookshelfExclusions(excludedFolders.filter(f => excludedFolderKey(f) !== excludedFolderKey(folder)));
-						}),
-				);
+		const toggleFormat = (id: typeof READABLE_FORMATS[number]["id"], value: boolean): void => {
+			const current = normalizeDisabledFormats(settings.disabledFormats);
+			settings.disabledFormats = normalizeDisabledFormats(value ? current.filter(item => item !== id) : [...current, id]);
+			void this.plugin.persistData();
+			if (id === "pdf") this.plugin.pdfReading?.settingsChanged();
+			else {
+				const fmt = READABLE_FORMATS.find(f => f.id === id);
+				if (fmt) new Notice(t(fmt.nameKey) + label(" · 重载插件后完全生效", " · Reload the plugin to apply fully"));
+			}
+			this.renderSettings();
+		};
+
+		section("general", label("通用", "General"));
+		setting(t("langLabel"), setting => {
+			setting.settingEl.addClass("unreader-language");
+			this.renderLanguageSwitch(setting.controlEl);
+		},
+			label("自动跟随 Obsidian，也可固定中文或 English。", "Follow Obsidian, or stay pinned to 中文 / English."));
+
+		section("general", t("secFormatManager"));
+		const disabled = normalizeDisabledFormats(settings.disabledFormats);
+		this.initialFormats ??= [...disabled];
+		for (const fmt of READABLE_FORMATS) {
+			setting(t(fmt.nameKey), setting => {
+				setting.settingEl.addClass("unreader-format");
+				setting.addToggle(b => b.setValue(!disabled.includes(fmt.id)).onChange(v => toggleFormat(fmt.id, v)));
 			});
 		}
+		custom(t("fmtManagerName"), root => {
+			root.createDiv({ cls: "unreader-settings-note", text: t("fmtManagerDesc") });
+		});
+		setting(label("重载后完全生效", "Reload to apply changes"), setting => {
+			const confirmHost = setting.settingEl.createDiv({ cls: "unreader-row-confirm" });
+			setting.addButton(b => b.setButtonText(label("重新加载", "Reload")).onClick(() => {
+				confirmHost.empty();
+				inlineConfirm(confirmHost, {
+					message: label("当前阅读界面可能关闭，请先完成正在编辑的内容。", "Reading panes may close. Finish editing first."),
+					confirmText: label("重新加载", "Reload"),
+					onConfirm: () => this.plugin.reloadAfterFormatChange(),
+				});
+			}));
+		}, undefined, () => READABLE_FORMATS.some(({ id }) => id !== "pdf"
+			&& normalizeDisabledFormats(settings.disabledFormats).includes(id) !== this.initialFormats?.includes(id)));
 
-		heading(t("secFeed"));
-		row(
-			t("feedRefreshOnOpenName"),
-			t("feedRefreshOnOpenDesc"),
-			setting => {
-				setting.addToggle(toggle => toggle
-					.setValue(this.plugin.settings.feeds.refreshOnOpen)
-					.onChange(value => {
-						this.plugin.settings.feeds.refreshOnOpen = value;
-						void this.plugin.persistData();
-					}));
-			},
-		);
-		row(
-			t("feedMarkReadName"),
-			t("feedMarkReadDesc"),
-			setting => {
-				setting.addToggle(toggle => toggle
-					.setValue(this.plugin.settings.feeds.markReadOnOpen)
-					.onChange(value => {
-						this.plugin.settings.feeds.markReadOnOpen = value;
-						void this.plugin.persistData();
-					}));
-			},
-		);
-		row(
-			t("feedFulltextName"),
-			t("feedFulltextDesc"),
-			setting => {
-				setting.addToggle(toggle => toggle
-					.setValue(this.plugin.settings.feeds.autoFulltext)
-					.onChange(value => {
-						this.plugin.settings.feeds.autoFulltext = value;
-						void this.plugin.persistData();
-					}));
-			},
-		);
-		row(
-			t("feedRemoteImagesName"),
-			t("feedRemoteImagesDesc"),
-			setting => {
-				setting.addToggle(toggle => toggle
-					.setValue(this.plugin.settings.feeds.loadRemoteImages)
-					.onChange(value => {
-						this.plugin.settings.feeds.loadRemoteImages = value;
-						void this.plugin.persistData();
-					}));
-			},
-		);
-		row(
-			t("feedEntryLimitName"),
-			t("feedEntryLimitDesc"),
-			setting => {
-				setting.addSlider(slider => keepSliderValueTooltip(slider
-					.setLimits(20, 1000, 20)
-					.setValue(this.plugin.settings.feeds.entryLimit))
-					.onChange(value => {
-						this.plugin.settings.feeds.entryLimit = value;
-						void this.plugin.persistData();
-					}));
-			},
-		);
-		row(
-			t("feedImageCacheName"),
-			t("feedImageCacheDesc"),
-			setting => {
-				setting.addSlider(slider => keepSliderValueTooltip(slider
-					.setLimits(0, 1024, 25)
-					.setValue(this.plugin.settings.feeds.imageCacheMb))
-					.onChange(value => {
-						this.plugin.settings.feeds.imageCacheMb = value;
-						void this.plugin.persistData();
-					}));
-			},
-		);
-		row(
-			t("feedMediaCacheName"),
-			t("feedMediaCacheDesc"),
-			setting => {
-				setting
-					.addSlider(slider => keepSliderValueTooltip(slider
-						.setLimits(0, 4096, 100)
-						.setValue(this.plugin.settings.feeds.mediaCacheMb))
-						.onChange(value => {
-							this.plugin.settings.feeds.mediaCacheMb = value;
-							void this.plugin.persistData();
-						}))
-					.addButton(button => markDestructive(button.setButtonText(t("feedClearMediaCache"))).onClick(async () => {
-						await this.plugin.feedMediaStore.clear();
-						new Notice(t("feedCachesCleared"));
-					}));
-			},
-		);
+		section("general", t("secCustomButtons"));
+		setting(t("customButtonAddName"), setting => {
+			setting.addButton(b => b.setButtonText(t("customButtonAdd")).setCta().onClick(() => {
+				const target = (this.plugin.settings.customButtons ?? []).length;
+				this.editingButton = {
+					originalId: null,
+					target,
+					draft: { id: "", commandId: "", label: "", icon: "zap", showInRail: true, showInSelbar: true },
+				};
+				this.renderSettings();
+			}));
+		}, label("绑定任意 Obsidian 命令；可独立出现在侧边工具栏或划词工具条。", "Bind any Obsidian command; show it in the side toolbar, selection bar, or both."));
+		if (this.editingButton?.originalId === null) {
+			custom(label("编辑按钮", "Edit button"), root => this.renderButtonEditor(root));
+		}
+		const buttons = settings.customButtons ?? [];
+		buttons.forEach((btn, index) => {
+			setting(btn.label || btn.commandId, setting => this.renderCustomButtonCard(setting, btn, index),
+				tf("cbCommandDesc", { id: btn.commandId }));
+			if (this.editingButton?.originalId === btn.id) {
+				custom(label("编辑按钮", "Edit button"), root => this.renderButtonEditor(root));
+			}
+		});
 
-		// 资源管理只属于设置层：外观面板负责选择“用哪一项”，这里负责保留、移除
-		// 与删除资源本体。两者共用 ResourceStore，但不再让外观面板承担管理职责。
-		heading(t("resSecTitle"));
+		section("shelf", label("书架与笔记", "Bookshelf and notes"));
+		setting(label("跟随 Obsidian 排除规则", "Follow Obsidian exclusions"), setting => {
+			setting.addToggle(b => b.setValue(settings.bookshelfFollowObsidianExclusions !== false).onChange(v => {
+				settings.bookshelfFollowObsidianExclusions = v;
+				void this.saveBookshelfExclusions();
+			}));
+		}, label("也按 Obsidian 的排除规则隐藏书籍；文件、进度和标注不变。", "Also hide books excluded in Obsidian. Files, progress and notes stay."));
 
-		blocks.push(this.resourceRow(
-			"font",
-			t("resFontName"),
-			t("resFontDesc"),
-		));
-		blocks.push(this.resourceRow(
-			"image",
-			t("resImageName"),
-			t("resImageDesc"),
-		));
+		const excludedFolders = settings.bookshelfExcludedFolders ?? [];
+		setting(t("shelfExtraExcludeName"), setting => {
+			setting.addButton(b => b.setButtonText(this.folderPicker === "excluded" ? t("cancel") : t("shelfExcludeAddFolder")).onClick(() => {
+				this.folderPicker = this.folderPicker === "excluded" ? null : "excluded";
+				this.migrationReview = null;
+				this.renderSettings();
+			}));
+		}, excludedFolders.length ? t("shelfExtraExcludeSome") : t("shelfExtraExcludeNone"));
+		if (this.folderPicker === "excluded") {
+			custom(label("选择文件夹", "Choose folder"), root => this.renderFolderPicker(root, "excluded"));
+		}
+		for (const folder of excludedFolders) {
+			setting(folder, setting => {
+				setting.addButton(b => b.setButtonText(t("shelfExcludeRemoveFolder")).onClick(() => {
+					void this.saveBookshelfExclusions(excludedFolders.filter(f => excludedFolderKey(f) !== excludedFolderKey(folder)));
+				}));
+			}, label("只从书架隐藏，文件和进度保留。", "Hidden from the shelf only; files and progress stay."));
+		}
+		setting(t("excludeNotesName"), setting => {
+			setting.addToggle(b => b.setValue(settings.excludeNotesFromSearch !== false).onChange(v => {
+				settings.excludeNotesFromSearch = v;
+				void this.plugin.persistData();
+				void this.plugin.syncExclusions();
+			}));
+		}, label("同时从关系图谱和快速切换中隐藏标注笔记；书籍和标注保留。", "Also hide annotation notes from Graph and Quick Switcher. Books and highlights stay."));
 
-		// ── 库内文件 ──
-		// 这一栏与撤下的「资料库」栏的区别值得写清楚：**它不改任何落点**，只往官方的
-		// 「排除文件」里登记几条（见 core/exclusions.ts）—— 因此没有迁移面、没有失败面，
-		// 用户随时能在 设置 → 文件与链接 → 排除文件 里看见并撤回。
-		// 「目录被改名/挪走」不在这里处理：那是目录自愈（core/libraryFolders.ts）的事，
-		// 因为那件事本来就不该由用户配置。
-		heading(t("filesSecTitle"));
+		section("feeds", t("secFeed"));
+		setting(t("fmtNameRss"), setting => {
+			setting.addToggle(b => b.setValue(!rssDisabled()).onChange(v => toggleFormat("rss", v)));
+		}, label("关闭后隐藏订阅入口，已有订阅数据保留。", "Turn off to hide feed entry points; subscription data stays."));
+		const feedRows: Array<["refreshOnOpen" | "markReadOnOpen" | "autoFulltext" | "loadRemoteImages", string, string]> = [
+			["refreshOnOpen", t("feedRefreshOnOpenName"), label("打开订阅页时检查一次更新。", "Check for updates once when the feeds view opens.")],
+			["markReadOnOpen", t("feedMarkReadName"), label("打开文章时自动记已读。", "Mark articles read when opened.")],
+			["autoFulltext", t("feedFulltextName"), label("只有摘要时尝试抓取全文。", "Fetch the full page when only a summary exists.")],
+			["loadRemoteImages", t("feedRemoteImagesName"), label("关闭可省流量并保护隐私。", "Off saves data and protects privacy.")],
+		];
+		for (const [key, name, desc] of feedRows) {
+			setting(name, setting => {
+				setting.addToggle(b => b.setValue(settings.feeds[key]).onChange(v => {
+					settings.feeds[key] = v;
+					void this.plugin.persistData();
+				}));
+			}, desc, () => !rssDisabled());
+		}
 
-		row(
-			t("excludeNotesName"),
-			tf("excludeNotesDesc", { root: DEFAULT_ROOT, data: DATA_DIR_NAME }),
-			setting => {
-				setting.addToggle(toggle =>
-					toggle
-						.setValue(this.plugin.settings.excludeNotesFromSearch !== false)
-						.onChange(v => {
-							this.plugin.settings.excludeNotesFromSearch = v;
-							void this.plugin.persistData();
-							void this.plugin.syncExclusions();
-						}),
-				);
-			},
-		);
+		section("feeds", label("保留与缓存", "Retention and cache"));
+		const cacheRows: Array<["entryLimit" | "imageCacheMb" | "mediaCacheMb", string, string]> = [
+			["entryLimit", t("feedEntryLimitName"), label("超出数量后清理较早文章；星标、笔记和已保存文章保留。", "Prunes older articles; starred, noted and saved items stay.")],
+			["imageCacheMb", t("feedImageCacheName"), label("本机图片离线缓存上限，0 表示不缓存。", "Offline image cache on this device; 0 means no cache.")],
+			["mediaCacheMb", t("feedMediaCacheName"), label("仅在你手动下载播客时占用。", "Used only when you download a podcast.")],
+		];
+		for (const [key, name, desc] of cacheRows) {
+			setting(name, setting => limitRow(this.plugin, setting, key), desc);
+		}
+		custom(label("清理缓存", "Clear cache"), root => usageRow(this.plugin, root));
 
-		// ── 诊断：可选的内存调试日志，导出后发给开发者排查 ──
-		heading(t("diagSecTitle"));
+		section("data", label("数据目录", "Data folder"));
+		const path = dataRootOf(normalizeDataFolder(settings.dataFolder)) + "/" + DATA_DIR_NAME;
+		setting(t("dataFolderName"), setting => {
+			setting.addButton(b => b.setButtonText(this.folderPicker === "data" ? t("cancel") : t("dataFolderPick")).onClick(() => {
+				this.folderPicker = this.folderPicker === "data" ? null : "data";
+				this.migrationReview = null;
+				this.renderSettings();
+			}));
+			if (settings.dataFolder) {
+				setting.addButton(b => b.setButtonText(t("dataFolderUseDefault")).onClick(() => {
+					void this.chooseDataFolder(null);
+				}));
+			}
+		}, label("当前：", "Current: ") + path);
+		custom(label("迁移说明", "Migration"), root => {
+			root.createDiv({
+				cls: "unreader-settings-note",
+				text: label("这里保存进度、标注、预设、订阅与资源；切换位置不会移动书籍。", "Stores progress, notes, presets, feeds and resources. Books stay where they are."),
+			});
+		});
+		if (this.folderPicker === "data") {
+			custom(label("选择数据目录", "Choose data folder"), root => this.renderFolderPicker(root, "data"));
+		}
+		if (this.migrationReview) {
+			custom(t("migrateModalTitle"), root => this.renderMigrationReview(root));
+		}
 
-		row(
-			t("diagLogName"),
-			t("diagLogDesc"),
-			setting => {
-				setting.addToggle(toggle =>
-					toggle
-						.setValue(!!this.plugin.settings.debugLog)
-						.onChange(v => {
-							this.plugin.settings.debugLog = v;
-							void this.plugin.persistData();
-							this.renderSettings();
-						}),
-				);
-			},
-		);
+		section("data", label("共享资源", "Shared resources"));
+		const resourceRow = (kind: SharedResourceKind, name: string, desc: string): void => {
+			setting(name, setting => {
+				setting.addButton(button => {
+					button.buttonEl.addClass("unreader-resource-link");
+					const draw = (): void => {
+						const ready = this.plugin.resourceStore?.isReady !== false;
+						const count = ready ? (this.plugin.resourceStore?.list(kind).length ?? 0) + label(" 个", "") : "…";
+						button.setButtonText(`${count} · ${this.resourceOpen === kind ? t("cancel") : t("resManage")}`);
+					};
+					draw();
+					void this.plugin.whenDataReady().then(() => {
+						if (button.buttonEl?.isConnected !== false) draw();
+					}).catch(() => undefined);
+					button.onClick(() => {
+						this.resourceOpen = this.resourceOpen === kind ? null : kind;
+						this.resourcePanelSeq += 1;
+						this.renderSettings();
+					});
+				});
+			}, desc);
+			if (this.resourceOpen === kind) {
+				custom(kind === "font" ? t("resManagerFontTitle") : t("resManagerImageTitle"),
+					root => this.renderResourcePanel(root, kind));
+			}
+		};
+		resourceRow("font", t("resFontName"), t("resFontDesc"));
+		resourceRow("image", t("resImageName"), t("resImageDesc"));
 
-		row(
-			t("diagExportName"),
-			tf("diagExportDesc", { count: debugLog.entryCount() }),
-			setting => {
-				setting.addButton(btn =>
-					btn.setButtonText(t("diagCopyLog")).onClick(async () => {
-						if (debugLog.entryCount() === 0) {
-							new Notice(t("diagNoLog"));
-							return;
-						}
-						try {
-							await navigator.clipboard.writeText(debugLog.buildReport());
-							new Notice(t("diagLogCopied"));
-						} catch {
-							new Notice(t("copyFailed"));
-						}
-					}),
-				);
-				setting.addButton(btn =>
-					btn.setButtonText(t("diagSaveToVault")).onClick(async () => {
-						if (debugLog.entryCount() === 0) {
-							new Notice(t("diagNoLog"));
-							return;
-						}
-						try {
-							const path = await this.saveReportToVault();
-							new Notice(tf("diagLogSaved", { path }));
-						} catch {
-							new Notice(t("diagLogSaveFailed"));
-						}
-					}),
-				);
-				setting.addButton(btn =>
-					btn.setButtonText(t("diagClear")).onClick(() => {
+		section("more", label("诊断与日志", "Diagnostics and log"));
+		setting(t("diagLogName"), setting => {
+			setting.addToggle(b => b.setValue(!!settings.debugLog).onChange(v => {
+				settings.debugLog = v;
+				void this.plugin.persistData();
+				this.renderSettings();
+			}));
+		}, label("排查问题时再开启；关闭时不记录任何内容。", "Turn on only for troubleshooting; nothing is recorded while off."));
+		setting(t("diagExportName"), setting => {
+			setting.addButton(btn => btn.setButtonText(t("diagCopyLog")).onClick(async () => {
+				if (debugLog.entryCount() === 0) {
+					new Notice(t("diagNoLog"));
+					return;
+				}
+				try {
+					await navigator.clipboard.writeText(debugLog.buildReport());
+					new Notice(t("diagLogCopied"));
+				} catch {
+					new Notice(t("copyFailed"));
+				}
+			}));
+			setting.addButton(btn => btn.setButtonText(t("diagSaveToVault")).onClick(async () => {
+				if (debugLog.entryCount() === 0) {
+					new Notice(t("diagNoLog"));
+					return;
+				}
+				try {
+					const savedPath = await this.saveReportToVault();
+					new Notice(tf("diagLogSaved", { path: savedPath }));
+				} catch {
+					new Notice(t("diagLogSaveFailed"));
+				}
+			}));
+			const confirmHost = setting.settingEl.createDiv({ cls: "unreader-row-confirm" });
+			setting.addButton(btn => btn.setButtonText(t("diagClear")).onClick(() => {
+				confirmHost.empty();
+				inlineConfirm(confirmHost, {
+					message: label("清空全部诊断日志？", "Clear all diagnostic entries?"),
+					confirmText: t("diagClear"),
+					destructive: true,
+					onConfirm: () => {
 						debugLog.clear();
 						this.renderSettings();
-					}),
-				);
-			},
-		);
+					},
+				});
+			}));
+		}, label("当前已记录 ", "Recorded entries: ") + debugLog.entryCount() + label(" 条。", "."));
 
-		// ── 反馈渠道：与 UNmemos 同一套联系方式 ──
-		heading(t("feedbackSecTitle"));
-		blocks.push({ kind: "custom", name: t("feedbackCardTitle"), render: root => this.renderFeedback(root) });
-
-		return blocks;
+		section("more", label("帮助与反馈", "Help and feedback"));
+		custom(t("feedbackCardTitle"), root => this.renderFeedback(root));
+		return items;
 	}
 
-	/** 语言开关：自动 / 中文 / EN 三段。点一下就落盘 + 重画整页 + 重注册命令，
-	 *  不需要重载插件。
-	 *
-	 *  走 `custom` 块而不是普通 row：分段控件要占满整行，做成 row 会被官方
-	 *  「名称 | 控件」的横向排布挤到右侧窄栏里。
-	 *
-	 *  「自动」这一档把**探测到的源 locale 与解析结果**都写在标签上。理由：
-	 *  auto 档唯一的信息盲区就是「我到底会看到什么」——用户改的是 Obsidian 软件
-	 *  语言，而结果取决于 moment.locale() 这个他看不到的值。把 `zh-TW → 中文`
-	 *  这条解析链显式写出来，用户才能确认「繁体也算中文」这类规则生效了，
-	 *  而不是只能靠切过去看结果。 */
-	private renderLanguageSwitch(root: HTMLElement): void {
-		root.createEl("p", { text: t("langDesc"), cls: "setting-item-description" });
-		const seg = root.createDiv("unreader-lang-switch");
+	private renderLanguageSwitch(controlEl: HTMLElement): void {
+		// 开关必须挂成 controlEl 的子节点。直接把类加在 controlEl 上会让 Obsidian 的
+		// `.setting-item-control { flex: 1 1 auto; justify-content: flex-end }` 把带边框的
+		// 开关整条撑满行宽：按钮被挤到最右，左边空出一大块。
+		const container = controlEl.createDiv({ cls: "unreader-lang-switch" });
 		const current: LangPref = normalizeLangPref(this.plugin.settings.language);
-		// 三档标签一律用**语言自身的名字**（中文 / English），不跟界面语言变 ——
-		// 否则英文界面下「自动」档会显示成 "Auto (currently: 中文)"，中英混排很别扭。
 		const options: Array<[LangPref, string]> = [
 			["auto", t("langAuto")],
 			["zh", "中文"],
 			["en", "English"],
 		];
-		for (const [value, label] of options) {
-			const btn = seg.createEl("button", {
+		for (const [value, text] of options) {
+			const btn = container.createEl("button", {
 				cls: `unreader-lang-btn${current === value ? " is-active" : ""}`,
-				text: label,
+				text,
 				attr: { type: "button" },
 			});
+			btn.setAttribute("aria-pressed", String(current === value));
 			btn.addEventListener("click", () => {
 				if (current === value) return;
 				void this.plugin.applyLanguage(value).then(() => this.renderSettings());
 			});
 		}
-		// 仅在 auto 档下方补一行解析说明，钉死档不需要（它就是自己）。
-		if (current === "auto") {
-			const locale = detectAppLocale();
-			const resolved = resolveLang("auto");
-			root.createEl("p", {
-				text: tf("langAutoResolved", { locale, lang: resolved === "zh" ? "中文" : "English" }),
-				cls: "setting-item-description unreader-lang-hint",
+	}
+
+	/** 落盘排除文件夹并让已打开的书架当场跟随（书架刷新但阅读位置不变）。 */
+	private async saveBookshelfExclusions(next?: string[]): Promise<void> {
+		if (next) {
+			this.plugin.settings.bookshelfExcludedFolders = [
+				...new Map(
+					next
+						.map(f => normalizeExcludedFolder(f))
+						.filter(f => f !== "")
+						.map(f => [excludedFolderKey(f), f] as const),
+				).values(),
+			];
+		}
+		await this.plugin.persistData();
+		this.plugin.refreshBookshelfPanel();
+		if (next) this.renderSettings();
+	}
+
+	private buttonId(): string {
+		return `cb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+	}
+
+	private async removeCustomButton(id: string): Promise<void> {
+		this.plugin.settings.customButtons = (this.plugin.settings.customButtons ?? []).filter(b => b.id !== id);
+		await this.plugin.persistData();
+		this.plugin.refreshCustomButtons();
+		if (this.editingButton?.originalId === id) this.editingButton = null;
+		this.renderSettings();
+	}
+
+	private async reorderCustomButton(id: string, index: number): Promise<void> {
+		const items = this.plugin.settings.customButtons ?? [];
+		const from = items.findIndex(button => button.id === id);
+		if (from < 0 || from === index || index < 0 || index >= items.length) return;
+		items.splice(index, 0, ...items.splice(from, 1));
+		await this.plugin.persistData();
+		this.plugin.refreshCustomButtons();
+		this.renderSettings();
+	}
+
+	private renderCustomButtonCard(setting: Setting, btn: CustomButton, index: number): void {
+		const root = setting.settingEl;
+		root.empty();
+		root.addClass("unreader-cb-card");
+		const grip = root.createSpan({ cls: "unreader-grip", attr: { draggable: "true" } });
+		setIcon(grip, "grip-vertical");
+		const mime = "application/x-unreader-button";
+		grip.addEventListener("dragstart", e => e.dataTransfer?.setData(mime, btn.id));
+		root.addEventListener("dragover", e => {
+			if (e.dataTransfer?.types.includes(mime)) e.preventDefault();
+		});
+		root.addEventListener("drop", e => {
+			const id = e.dataTransfer?.getData(mime);
+			if (!id) return;
+			e.preventDefault();
+			void this.reorderCustomButton(id, index);
+		});
+		const edit = root.createEl("button", {
+			cls: `unreader-edit-button${this.editingButton?.originalId === btn.id ? " is-editing" : ""}`,
+			attr: { type: "button", title: btn.commandId },
+		});
+		setIcon(edit.createSpan(), btn.icon || "zap");
+		edit.createSpan({ text: btn.label || btn.commandId });
+		edit.addEventListener("click", () => {
+			if (this.editingButton?.originalId === btn.id) {
+				this.editingButton = null;
+			} else {
+				this.editingButton = {
+					originalId: btn.id,
+					target: index,
+					draft: { ...btn, showInRail: btn.showInRail !== false, showInSelbar: btn.showInSelbar !== false },
+				};
+			}
+			this.renderSettings();
+		});
+		this.renderPositionChips(root.createDiv({ cls: "unreader-cb-chips" }), btn, () => {
+			void this.plugin.persistData();
+			this.plugin.refreshCustomButtons();
+		});
+	}
+
+	private renderPositionChips(
+		host: HTMLElement,
+		target: Pick<CustomButton, "showInRail" | "showInSelbar">,
+		onChange?: () => void,
+	): void {
+		for (const key of ["showInRail", "showInSelbar"] as const) {
+			const rail = key === "showInRail";
+			const chip = host.createEl("button", {
+				cls: "unreader-cb-chip",
+				text: t(rail ? "cbChipRail" : "cbChipSelbar"),
+				attr: { type: "button", title: t(rail ? "cbChipRailTip" : "cbChipSelbarTip") },
+			});
+			const sync = (): void => {
+				chip.classList.toggle("is-on", target[key]);
+				chip.setAttribute("aria-pressed", String(target[key]));
+			};
+			sync();
+			chip.addEventListener("click", () => {
+				target[key] = !target[key];
+				sync();
+				onChange?.();
 			});
 		}
 	}
 
-	/** 反馈卡：命令式与声明式两条渲染路径共用同一份 DOM 构建。 */
+	private renderButtonEditor(root: HTMLElement): void {
+		const state = this.editingButton;
+		if (!state) return;
+		const existing = state.originalId !== null;
+		const buttons = this.plugin.settings.customButtons ?? [];
+		const draft = state.draft;
+		root.addClass("unreader-button-editor");
+		const head = root.createDiv("unreader-editor-head");
+		head.createDiv({ cls: "unreader-panel-title", text: existing ? label("编辑按钮", "Edit button") : label("添加按钮", "Add button") });
+
+		const nameField = root.createDiv("unreader-editor-field");
+		nameField.createDiv({ cls: "unreader-editor-label", text: t("cbFieldLabel") });
+		const nameInput = nameField.createEl("input", {
+			type: "text",
+			cls: "unreader-editor-input",
+			attr: { maxlength: "40", placeholder: t("customButtonLabelDesc") },
+		});
+		nameInput.value = draft.label;
+		nameInput.addEventListener("input", () => { draft.label = nameInput.value; });
+
+		const commandField = root.createDiv("unreader-editor-field");
+		commandField.createDiv({ cls: "unreader-editor-label", text: t("cbCommandLabel") });
+		const currentCommand = commandField.createDiv({ cls: "unreader-command-current" });
+		const drawCurrentCommand = (): void => {
+			currentCommand.empty();
+			const picked = listAppCommands(this.app).find(command => command.id === draft.commandId);
+			if (!draft.commandId) {
+				currentCommand.createSpan({ text: label("尚未选择命令", "No command selected"), cls: "unreader-command-empty" });
+				return;
+			}
+			currentCommand.createSpan({ text: picked?.name ?? draft.commandId, cls: "unreader-command-name" });
+			currentCommand.createSpan({ text: draft.commandId, cls: "unreader-command-id" });
+		};
+		drawCurrentCommand();
+		const commandSearch = commandField.createEl("input", {
+			type: "search",
+			cls: "unreader-command-query",
+			attr: { placeholder: label("搜索命令名称或 ID", "Search command name or ID") },
+		});
+		const commandList = commandField.createDiv({ cls: "unreader-command-list" });
+		const drawCommands = (): void => {
+			commandList.empty();
+			const query = commandSearch.value.trim().toLowerCase();
+			const matches = bindableCommands(this.app, buttons, state.originalId)
+				.filter(command => !query || command.name.toLowerCase().includes(query) || command.id.toLowerCase().includes(query));
+			if (!matches.length) {
+				commandList.createDiv({ cls: "unreader-command-empty", text: label("没有匹配的命令", "No matching commands") });
+				return;
+			}
+			for (const command of matches.slice(0, 60)) {
+				const option = commandList.createEl("button", {
+					cls: `unreader-command-option${command.id === draft.commandId ? " is-active" : ""}`,
+					attr: { type: "button", "aria-pressed": String(command.id === draft.commandId) },
+				});
+				option.createSpan({ text: command.name, cls: "unreader-command-option-name" });
+				option.createSpan({ text: command.id, cls: "unreader-command-option-id" });
+				option.addEventListener("click", () => {
+					draft.commandId = command.id;
+					if (!draft.label.trim()) {
+						draft.label = command.name.slice(0, 40);
+						nameInput.value = draft.label;
+					}
+					drawCurrentCommand();
+					drawCommands();
+				});
+			}
+			if (matches.length > 60) {
+				commandList.createDiv({
+					cls: "unreader-command-more",
+					text: label("还有更多，继续输入可缩小范围", "More matches — keep typing to narrow"),
+				});
+			}
+		};
+		drawCommands();
+		commandSearch.addEventListener("input", drawCommands);
+
+		const iconField = root.createDiv("unreader-editor-field");
+		iconField.createDiv({ cls: "unreader-editor-label", text: t("cbFieldIcon") });
+		const iconRow = iconField.createDiv("unreader-icon-row");
+		const iconInput = iconRow.createEl("input", {
+			type: "text",
+			cls: "unreader-editor-input",
+			attr: { maxlength: "64", placeholder: label("图标名，如 star", "Icon name, e.g. star") },
+		});
+		iconInput.value = draft.icon;
+		const preview = iconRow.createSpan({ cls: "unreader-icon-preview" });
+		const iconSearch = iconField.createEl("input", {
+			type: "search",
+			cls: "unreader-icon-query",
+			attr: { placeholder: label("搜索常用图标", "Search common icons"), "aria-label": label("搜索图标", "Find icon") },
+		});
+		const grid = iconField.createDiv("unreader-icon-grid");
+		const selectIcon = (value: string): void => {
+			draft.icon = value.trim() || "zap";
+			preview.empty();
+			setIcon(preview, draft.icon);
+			for (const node of grid.querySelectorAll("button")) {
+				node.setAttribute("aria-pressed", String(node.title === draft.icon));
+			}
+		};
+		iconInput.addEventListener("input", () => selectIcon(iconInput.value));
+		const drawIcons = (): void => {
+			grid.empty();
+			const query = iconSearch.value.trim().toLowerCase();
+			for (const [id, zh] of Object.entries(ICON_CHOICES)) {
+				if (query && !(id + zh).toLowerCase().includes(query)) continue;
+				const button = grid.createEl("button", {
+					cls: "clickable-icon",
+					attr: { type: "button", title: id, "aria-label": label(zh, id) },
+				});
+				setIcon(button, id);
+				button.addEventListener("click", () => {
+					iconInput.value = id;
+					selectIcon(id);
+				});
+			}
+			selectIcon(draft.icon);
+		};
+		drawIcons();
+		iconSearch.addEventListener("input", drawIcons);
+
+		const showField = root.createDiv("unreader-editor-field");
+		showField.createDiv({ cls: "unreader-editor-label", text: t("cbFieldShowIn") });
+		this.renderPositionChips(showField.createDiv({ cls: "unreader-cb-chips" }), draft);
+
+		const orderField = root.createDiv("unreader-editor-field");
+		const orderRow = orderField.createDiv("unreader-editor-order");
+		orderRow.createDiv({ cls: "unreader-editor-label", text: label("顺序", "Order") });
+		const orderText = orderRow.createSpan({ cls: "unreader-editor-order-text" });
+		const buttonsRow = orderRow.createDiv("unreader-editor-order-actions");
+		const total = buttons.length + (existing ? 0 : 1);
+		const syncOrder = (): void => {
+			orderText.setText(`${state.target + 1} / ${Math.max(1, total)}`);
+			upBtn.disabled = state.target <= 0;
+			downBtn.disabled = state.target >= total - 1;
+		};
+		const upBtn = buttonsRow.createEl("button", {
+			text: label("上移", "Up"),
+			attr: { type: "button" },
+		});
+		const downBtn = buttonsRow.createEl("button", {
+			text: label("下移", "Down"),
+			attr: { type: "button" },
+		});
+		upBtn.addEventListener("click", () => {
+			if (state.target <= 0) return;
+			state.target -= 1;
+			syncOrder();
+		});
+		downBtn.addEventListener("click", () => {
+			if (state.target >= total - 1) return;
+			state.target += 1;
+			syncOrder();
+		});
+		syncOrder();
+
+		const confirmHost = root.createDiv({ cls: "unreader-row-confirm" });
+		const actions = root.createDiv({ cls: "unreader-editor-actions" });
+		if (existing) {
+			actions.createEl("button", {
+				cls: "mod-warning",
+				text: t("customButtonRemove"),
+				attr: { type: "button" },
+			}).addEventListener("click", () => {
+				confirmHost.empty();
+				inlineConfirm(confirmHost, {
+					message: draft.label || draft.commandId,
+					confirmText: t("customButtonRemove"),
+					destructive: true,
+					onConfirm: () => state.originalId ? this.removeCustomButton(state.originalId) : undefined,
+				});
+			});
+		}
+		actions.createEl("button", {
+			text: label("复制", "Duplicate"),
+			attr: { type: "button" },
+		}).addEventListener("click", () => { void this.commitButtonEditor(true); });
+		actions.createEl("button", {
+			text: t("cancel"),
+			attr: { type: "button" },
+		}).addEventListener("click", () => {
+			this.editingButton = null;
+			this.renderSettings();
+		});
+		const save = actions.createEl("button", {
+			cls: "mod-cta",
+			text: label("保存", "Save"),
+			attr: { type: "button" },
+		});
+		save.addEventListener("click", () => { void this.commitButtonEditor(false); });
+	}
+
+	private async commitButtonEditor(copy: boolean): Promise<void> {
+		const state = this.editingButton;
+		if (!state) return;
+		const draft = state.draft;
+		if (!draft.commandId) {
+			new Notice(label("请先选择要绑定的命令", "Pick a command first"));
+			return;
+		}
+		const command = listAppCommands(this.app).find(item => item.id === draft.commandId);
+		const commandName = command?.name ?? draft.commandId;
+		const next: CustomButton = {
+			...draft,
+			id: copy || !state.originalId ? this.buttonId() : state.originalId,
+			label: (draft.label.trim() || commandName).slice(0, 40),
+			icon: draft.icon.trim() || "zap",
+		};
+		if (copy && state.originalId) {
+			next.label = ((draft.label.trim() || commandName).slice(0, 34) + label(" 副本", " copy")).slice(0, 40);
+		}
+		const items = this.plugin.settings.customButtons ?? (this.plugin.settings.customButtons = []);
+		if (state.originalId && !copy) {
+			const from = items.findIndex(button => button.id === state.originalId);
+			if (from < 0) return;
+			items.splice(from, 1);
+		}
+		const requestedTarget = copy && state.originalId ? state.target + 1 : state.target;
+		const target = Math.max(0, Math.min(requestedTarget, items.length));
+		items.splice(target, 0, next);
+		await this.plugin.persistData();
+		this.plugin.refreshCustomButtons();
+		this.editingButton = null;
+		this.renderSettings();
+	}
+
+	private renderFolderPicker(root: HTMLElement, mode: "excluded" | "data"): void {
+		root.addClass("unreader-pref-picker");
+		const head = root.createDiv("unreader-pref-picker-head");
+		head.createDiv({
+			cls: "unreader-panel-title",
+			text: mode === "excluded" ? t("shelfExcludePick") : t("dataFolderPick"),
+		});
+		head.createEl("button", { text: t("cancel"), attr: { type: "button" } }).addEventListener("click", () => {
+			this.folderPicker = null;
+			this.renderSettings();
+		});
+		const search = root.createEl("input", {
+			type: "search",
+			cls: "unreader-picker-search",
+			attr: { placeholder: label("搜索文件夹", "Search folders") },
+		});
+		const list = root.createDiv({ cls: "unreader-picker-list" });
+		const choices: FolderChoice[] = [];
+		try {
+			const vault = this.app.vault;
+			const folderRoot = vault.getRoot();
+			const folders = vault.getAllLoadedFiles()
+				.filter((item): item is TFolder => item instanceof TFolder && item !== folderRoot)
+				.sort((a, b) => a.path.localeCompare(b.path));
+			if (mode === "excluded") {
+				const taken = new Set((this.plugin.settings.bookshelfExcludedFolders ?? []).map(excludedFolderKey));
+				for (const folder of folders) {
+					if (taken.has(excludedFolderKey(folder.path))) continue;
+					choices.push({ path: folder.path, label: folder.path, search: folder.path });
+				}
+			} else {
+				choices.push({
+					path: null,
+					label: tf("pickRootDefault", { path: `${DEFAULT_ROOT}/${DATA_DIR_NAME}` }),
+					search: label("默认位置 default", "default"),
+				});
+				for (const folder of folders) {
+					if (folder.path === UNREADER_ROOT || folder.path.startsWith(`${UNREADER_ROOT}/`)) continue;
+					choices.push({
+						path: normalizeDataFolder(folder.path),
+						label: tf("pickRootTarget", {
+							path: folder.path,
+							to: dataRootOf(folder.path),
+							data: DATA_DIR_NAME,
+						}),
+						search: folder.path,
+					});
+				}
+			}
+		} catch { /* 取不到目录时显示空状态 */ }
+		const draw = (): void => {
+			list.empty();
+			const query = search.value.trim().toLowerCase();
+			const matches = choices.filter(choice => !query || choice.search.toLowerCase().includes(query) || choice.label.toLowerCase().includes(query));
+			if (!matches.length) {
+				list.createDiv({
+					cls: "unreader-picker-empty",
+					text: label("没有可选的文件夹", "No folders available"),
+				});
+				return;
+			}
+			for (const choice of matches.slice(0, 80)) {
+				const button = list.createEl("button", {
+					cls: "unreader-picker-option",
+					attr: { type: "button" },
+				});
+				button.createSpan({ text: choice.label });
+				button.addEventListener("click", () => {
+					if (mode === "excluded") {
+						this.folderPicker = null;
+						if (choice.path) void this.saveBookshelfExclusions([...(this.plugin.settings.bookshelfExcludedFolders ?? []), choice.path]);
+					} else {
+						this.folderPicker = null;
+						this.renderSettings();
+						void this.chooseDataFolder(choice.path);
+					}
+				});
+			}
+			if (matches.length > 80) {
+				list.createDiv({
+					cls: "unreader-command-more",
+					text: label("还有更多，继续输入可缩小范围", "More matches — keep typing to narrow"),
+				});
+			}
+		};
+		draw();
+		search.addEventListener("input", draw);
+	}
+
+	/** 切换数据落点：预检后在设置页内展开迁移预览，不再弹窗。 */
+	private async chooseDataFolder(nextValue: string | null): Promise<void> {
+		const current = normalizeDataFolder(this.plugin.settings.dataFolder);
+		const next = normalizeDataFolder(nextValue);
+		if (current === next) return;
+		await this.plugin.whenDataReady();
+		const plan = this.plugin.planDataFolder(next);
+		if (plan.collisions.length) {
+			const example = plan.collisions[0] ?? "";
+			new Notice(tf("dataCollisionNotice", { count: plan.collisions.length, example }));
+			return;
+		}
+		if (!plan.moves.length) {
+			const result = await this.plugin.applyDataFolder(next, { migrate: true });
+			this.renderSettings();
+			new Notice(result.ok
+				? tf("dataSetNoMigrate", { path: `${dataRootOf(next)}/${DATA_DIR_NAME}` })
+				: result.error ?? t("dataSwitchFailed"));
+			return;
+		}
+		this.migrationReview = { next, plan };
+		this.folderPicker = null;
+		this.renderSettings();
+	}
+
+	private renderMigrationReview(root: HTMLElement): void {
+		const review = this.migrationReview;
+		if (!review) return;
+		const plan = review.plan;
+		root.addClass("unreader-migration-review");
+		root.createDiv({ cls: "unreader-panel-title", text: t("migrateModalTitle") });
+		root.createDiv({
+			cls: "unreader-panel-desc",
+			text: tf("migrateModalLead", {
+				count: plan.moves.length,
+				from: plan.from,
+				to: plan.to,
+				data: DATA_DIR_NAME,
+			}),
+		});
+		const bytes = plan.moves.reduce((sum, move) => {
+			const file = this.app.vault.getAbstractFileByPath(move.from);
+			return sum + (file instanceof TFile ? file.stat.size : 0);
+		}, 0);
+		root.createDiv({
+			cls: "unreader-panel-meta",
+			text: (bytes / 1048576).toFixed(2) + " MB · "
+				+ label("书籍保留原位，不覆盖同名文件。", "Books stay put. Existing files will not be overwritten."),
+		});
+		const preview = plan.moves.slice(0, 12);
+		if (preview.length) {
+			const list = root.createEl("ul", { cls: "unreader-migration-list" });
+			for (const move of preview) list.createEl("li", { text: move.from });
+			if (plan.moves.length > preview.length) {
+				list.createEl("li", { text: tf("migrateModalMore", { count: plan.moves.length - preview.length }) });
+			}
+		}
+		const actions = root.createDiv({ cls: "unreader-migration-actions" });
+		const cancel = actions.createEl("button", { text: t("cancel"), attr: { type: "button" } });
+		const confirm = actions.createEl("button", {
+			cls: "mod-cta",
+			text: this.migrationBusy ? t("migrateInProgress") : t("migrateAndSwitch"),
+			attr: { type: "button" },
+		});
+		cancel.disabled = this.migrationBusy;
+		confirm.disabled = this.migrationBusy;
+		cancel.addEventListener("click", () => {
+			if (this.migrationBusy) return;
+			this.migrationReview = null;
+			this.renderSettings();
+		});
+		confirm.addEventListener("click", () => { void this.finishMigration(true); });
+
+		const advanced = root.createEl("details", { cls: "unreader-migration-advanced" });
+		advanced.createEl("summary", { text: label("高级选项", "Advanced") });
+		advanced.createEl("p", {
+			text: label("只切换目录会把已有数据留在旧位置。切换后可能看不到以前的进度和标注。", "Switching without moving leaves progress and notes behind."),
+		});
+		const switchHost = advanced.createDiv({ cls: "unreader-row-confirm" });
+		const switchOnly = advanced.createEl("button", {
+			text: t("migrateSwitchOnly"),
+			attr: { type: "button" },
+		});
+		switchOnly.disabled = this.migrationBusy;
+		switchOnly.addEventListener("click", () => {
+			switchHost.empty();
+			inlineConfirm(switchHost, {
+				message: label("旧数据将留在原位置。", "Existing data will stay behind."),
+				confirmText: t("migrateSwitchOnly"),
+				destructive: true,
+				onConfirm: () => this.finishMigration(false),
+			});
+		});
+	}
+
+	private async finishMigration(migrate: boolean): Promise<void> {
+		const review = this.migrationReview;
+		if (!review || this.migrationBusy) return;
+		this.migrationBusy = true;
+		this.renderSettings();
+		const result = await this.plugin.applyDataFolder(review.next, { migrate });
+		this.migrationBusy = false;
+		if (!result.ok) {
+			new Notice(result.error ?? (migrate ? t("dataMigrateFailed") : t("dataSwitchFailed")));
+			this.renderSettings();
+			return;
+		}
+		this.migrationReview = null;
+		this.renderSettings();
+		new Notice(migrate
+			? tf("dataMigratedDone", {
+				count: result.moved,
+				path: `${dataRootOf(review.next)}/${DATA_DIR_NAME}`,
+			})
+			: tf("dataSetLeaveBehind", {
+				path: `${dataRootOf(review.next)}/${DATA_DIR_NAME}`,
+				count: review.plan.moves.length,
+				from: review.plan.from,
+			}));
+	}
+
+	private renderResourcePanel(root: HTMLElement, kind: SharedResourceKind): void {
+		root.addClass("unreader-resource-panel-wrap");
+		const panel = root.createDiv({ cls: "unreader-resource-panel" });
+		panel.createDiv({
+			cls: "unreader-panel-desc",
+			text: label("资源随库同步；停用会保留文件，删除会清除引用。", "Resources sync with the vault. Disabling keeps files; deleting clears references."),
+		});
+		const listHost = panel.createDiv({ cls: "unreader-resource-list" });
+		listHost.createDiv({ cls: "unreader-resource-empty", text: label("正在读取…", "Loading…") });
+		const seq = ++this.resourcePanelSeq;
+		void (async (): Promise<void> => {
+			let resources: ManagedResource[];
+			try {
+				const loader = (this.plugin as unknown as {
+					listManagedResources?: (kind: SharedResourceKind) => Promise<ManagedResource[]>;
+				}).listManagedResources;
+				resources = typeof loader === "function"
+					? await loader.call(this.plugin, kind)
+					: (this.plugin.resourceStore?.list(kind) ?? []).map(resource => ({ ...resource, usedBy: 0 }));
+			} catch {
+				if (seq !== this.resourcePanelSeq || this.resourceOpen !== kind) return;
+				listHost.empty();
+				listHost.createDiv({ cls: "unreader-resource-empty", text: label("读取资源失败，请重试", "Could not load resources. Try again.") });
+				return;
+			}
+			if (seq !== this.resourcePanelSeq || this.resourceOpen !== kind) return;
+			listHost.empty();
+			if (!resources.length) {
+				listHost.createDiv({
+					cls: "unreader-resource-empty",
+					text: kind === "font" ? t("resManagerEmptyFonts") : t("resManagerEmptyImages"),
+				});
+				return;
+			}
+			for (const resource of resources) this.renderResourceRow(listHost, kind, resource);
+		})();
+	}
+
+	private renderResourceRow(host: HTMLElement, kind: SharedResourceKind, resource: ManagedResource): void {
+		const row = host.createDiv({ cls: `unreader-resource-row${resource.enabled ? "" : " is-disabled"}` });
+		if (kind === "image") {
+			const thumb = row.createDiv({ cls: "unreader-resource-thumb" });
+			const url = this.plugin.resourceStore?.resolve(resource.id) ?? "";
+			if (url) thumb.createEl("img", { attr: { src: url, alt: resource.name, loading: "lazy", decoding: "async" } });
+			else thumb.createSpan({ text: label("图片", "Image") });
+		}
+		const info = row.createDiv({ cls: "unreader-resource-info" });
+		info.createDiv({ cls: "unreader-resource-name", text: resource.name });
+		info.createDiv({
+			cls: "unreader-resource-meta",
+			text: resource.path + (resource.usedBy ? tf("resManagerReferenceCount", { count: resource.usedBy }) : ""),
+		});
+		const actions = row.createDiv({ cls: "unreader-resource-actions" });
+		const toggleLabel = actions.createEl("label", { cls: "unreader-resource-toggle" });
+		const toggle = toggleLabel.createEl("input", { type: "checkbox" });
+		toggle.checked = resource.enabled;
+		toggleLabel.createSpan({ text: resource.enabled ? t("resManagerKeep") : t("resManagerRemoved") });
+		toggle.addEventListener("change", () => {
+			void (async (): Promise<void> => {
+				toggle.disabled = true;
+				try {
+					await this.plugin.setManagedResourceEnabled(kind, resource.id, toggle.checked);
+					this.renderSettings();
+				} catch {
+					toggle.checked = !toggle.checked;
+					toggle.disabled = false;
+					new Notice(label("操作失败，请重试", "Something went wrong. Try again."));
+				}
+			})();
+		});
+		const deleteButton = actions.createEl("button", {
+			text: t("resManagerDelete"),
+			attr: { type: "button", title: t("resManagerDeleteTitle") },
+		});
+		const remove = async (): Promise<void> => {
+			const ok = await this.plugin.removeManagedResource(kind, resource.id);
+			if (!ok) {
+				deleteButton.disabled = false;
+				return;
+			}
+			new Notice(tf("resDeleted", { name: resource.name }));
+			this.renderSettings();
+		};
+		deleteButton.addEventListener("click", () => {
+			if (resource.usedBy > 0) {
+				actions.empty();
+				inlineConfirm(actions, {
+					message: tf("resDeleteConfirmBody", { name: resource.name, count: resource.usedBy }),
+					confirmText: t("resManagerDelete"),
+					destructive: true,
+					onConfirm: remove,
+					onCancel: () => this.renderSettings(),
+				});
+				return;
+			}
+			deleteButton.disabled = true;
+			void remove();
+		});
+	}
+
 	private renderFeedback(root: HTMLElement): void {
+		root.addClass("unreader-feedback-block");
 		root.createEl("p", {
 			text: t("feedbackCardDesc"),
-			cls: "setting-item-description",
+			cls: "unreader-feedback-intro",
 		});
-
 		const feedback = root.createDiv("unreader-feedback");
-
 		const qqItem = feedback.createDiv("unreader-feedback-item");
 		qqItem.createEl("img", {
 			cls: "unreader-feedback-qr",
@@ -623,489 +1272,13 @@ export class UNreaderSettingTab extends PluginSettingTab {
 			e.preventDefault();
 			openExternalLink(BILIBILI_URL);
 		});
-	}
-
-	/** 官方「排除文件」的条目数。只读、只用于设置页文案（用户得知道跟随了多少条）。 */
-	private obsidianExclusionCount(): number {
-		try {
-			const host = this.app.vault as unknown as { getConfig?: (key: string) => unknown };
-			const raw = host.getConfig?.("userIgnoreFilters");
-			return Array.isArray(raw) ? raw.filter(x => typeof x === "string" && x !== "").length : 0;
-		} catch {
-			return 0;
+		const version = this.plugin.manifest?.version;
+		if (version) {
+			root.createDiv({ cls: "unreader-settings-version", text: "UNreader " + version });
 		}
 	}
 
-	/** 添加一枚自定义按钮：默认两处位置都开、图标闪电；落盘后同步到已打开视图并重绘设置页。 */
-	private async addCustomButton(picked: CommandPick): Promise<void> {
-		const btn: CustomButton = {
-			id: `cb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-			commandId: picked.id,
-			label: picked.name.slice(0, 40),
-			icon: "zap",
-			showInRail: true,
-			showInSelbar: true,
-		};
-		this.plugin.settings.customButtons.push(btn);
-		await this.plugin.persistData();
-		this.plugin.refreshCustomButtons();
-		this.renderSettings();
-	}
-
-	/** 删除一枚按钮（按稳定 id）。 */
-	private async removeCustomButton(id: string): Promise<void> {
-		this.plugin.settings.customButtons = this.plugin.settings.customButtons.filter(b => b.id !== id);
-		await this.plugin.persistData();
-		this.plugin.refreshCustomButtons();
-		this.renderSettings();
-	}
-
-	/** 单枚按钮的编辑卡（2026-10-11 重做：官方 Setting 的横向排布在手机窄屏上会把
-	 *  标题挤成竖排单字、输入框压到看不见、toggle 没有文字标签，所以这里**清空官方壳
-	 *  自绘一张多行卡片**：命令名 + 完整命令 id 占一行、两个带标签的输入框一行、
-	 *  两个「点亮式」位置 chip 一行（点一下亮=显示，再点一下灭）、移除按钮收尾。
-	 *  每个字段都有可见文字标签，不靠 placeholder 猜（手机端 placeholder 常被压没）。
-	 *
-	 *  仍然是 `kind: "row"`（不是 custom）：test:settings 的 C5b 断言 custom 块数
-	 *  恰好为 1（反馈卡），多一块就会红；而且 row 的 name/desc 仍进声明式搜索索引。
-	 *  字段改动只落盘 + 同步视图，**不整页重绘**（避免输入时焦点与滚动位置丢失）；
-	 *  删除才整页重绘（行数变了），同 saveBookshelfExclusions 的口径。 */
-	private customButtonRows(blocks: UNreaderSettingBlock[], btn: CustomButton): void {
-		const patch = async (change: Partial<CustomButton>): Promise<void> => {
-			const target = this.plugin.settings.customButtons.find(b => b.id === btn.id);
-			if (!target) return;
-			Object.assign(target, change);
-			await this.plugin.persistData();
-			this.plugin.refreshCustomButtons();
-		};
-		blocks.push({
-			kind: "row",
-			// 行名/描述仍要写实：声明式下这是设置项在搜索索引里的名字，也是命令式下
-			// 官方壳的内容（虽然下面 render 里会被清空重建，但不能留空）。
-			name: btn.label || btn.commandId,
-			desc: tf("cbCommandDesc", { id: btn.commandId }),
-			render: setting => {
-				// 清空官方给的横向壳，整块改成自己的卡片（两条渲染路径都走到这里，
-				// 所以 ≤1.12 与 1.13+ 视觉一致；C3 的名字一致性比对读的是定义表，不受影响）。
-				setting.settingEl.empty();
-				setting.settingEl.addClass("unreader-cb-card", "unreader-settings");
-
-				// ── 第一行：命令 id（完整显示，允许换行；用户要能确认到底绑了哪条命令）──
-				const cmdRow = setting.settingEl.createDiv({ cls: "unreader-cb-cmd" });
-				cmdRow.createSpan({ cls: "unreader-cb-cmd-label", text: t("cbCommandLabel") });
-				cmdRow.createSpan({ cls: "unreader-cb-cmd-id", text: btn.commandId });
-
-				// ── 第二行：名称 + 图标两个带标签的输入框 ──
-				const fieldRow = setting.settingEl.createDiv({ cls: "unreader-cb-fields" });
-				const labelField = fieldRow.createDiv({ cls: "unreader-cb-field" });
-				labelField.createDiv({ cls: "unreader-cb-field-label", text: t("cbFieldLabel") });
-				const labelInput = labelField.createEl("input", { type: "text", cls: "unreader-cb-input" });
-				labelInput.value = btn.label;
-				labelInput.setAttribute("aria-label", t("cbFieldLabel"));
-				labelInput.addEventListener("input", () => {
-					void patch({ label: labelInput.value.trim().slice(0, 40) || btn.commandId });
-				});
-
-				const iconField = fieldRow.createDiv({ cls: "unreader-cb-field" });
-				iconField.createDiv({ cls: "unreader-cb-field-label", text: t("cbFieldIcon") });
-				const iconInput = iconField.createEl("input", { type: "text", cls: "unreader-cb-input" });
-				iconInput.value = btn.icon;
-				iconInput.setAttribute("aria-label", t("cbIconAria"));
-				iconInput.addEventListener("input", () => {
-					void patch({ icon: iconInput.value.trim().slice(0, 64) || "zap" });
-				});
-
-				// ── 第三行：两个「点亮式」位置 chip（短字，不用长句 toggle）──
-				const showRow = setting.settingEl.createDiv({ cls: "unreader-cb-show" });
-				showRow.createSpan({ cls: "unreader-cb-show-label", text: t("cbFieldShowIn") });
-				const chip = (
-					label: string,
-					tip: string,
-					on: boolean,
-					onToggle: (next: boolean) => void,
-				): HTMLElement => {
-					const b = showRow.createDiv({
-						cls: `unreader-cb-chip${on ? " is-on" : ""}`,
-						attr: { "aria-pressed": on ? "true" : "false", title: tip, "aria-label": tip },
-						text: label,
-					});
-					b.addEventListener("click", e => {
-						e.stopPropagation();
-						const next = !b.classList.contains("is-on");
-						b.classList.toggle("is-on", next);
-						b.setAttribute("aria-pressed", next ? "true" : "false");
-						onToggle(next);
-					});
-					return b;
-				};
-				chip(
-					t("cbChipRail"),
-					t("cbChipRailTip"),
-					btn.showInRail !== false,
-					v => void patch({ showInRail: v }),
-				);
-				chip(
-					t("cbChipSelbar"),
-					t("cbChipSelbarTip"),
-					btn.showInSelbar !== false,
-					v => void patch({ showInSelbar: v }),
-				);
-
-				// ── 第四行：移除（破坏性，与其它移除钮同口径）──
-				const removeRow = setting.settingEl.createDiv({ cls: "unreader-cb-remove-row" });
-				const removeBtn = removeRow.createEl("button", {
-					cls: "unreader-cb-remove",
-					text: t("customButtonRemove"),
-					attr: { "aria-label": t("customButtonRemove") },
-				});
-				markDestructiveSettingButton(removeBtn);
-				removeBtn.addEventListener("click", e => {
-					e.stopPropagation();
-					void this.removeCustomButton(btn.id);
-				});
-			},
-		});
-	}
-
-	/** 落盘排除文件夹并让已打开的书架当场跟随（书架正显示时重绘，模式与滚动位置不变）。 */
-	private async saveBookshelfExclusions(next?: string[]): Promise<void> {		if (next) {
-			// 归一化 + 去重（比较用小写键）：手写 `Books/` 与 `books` 是同一条，
-			// 与 `main.loadSettingsData` 同一口径 —— 否则读盘后被收敛、设置页显示与
-			// 落盘内容不一致。空条目直接丢掉（选文件夹不可能产生，但手改 data.json 会）。
-			this.plugin.settings.bookshelfExcludedFolders = [
-				...new Map(
-					next
-						.map(f => normalizeExcludedFolder(f))
-						.filter(f => f !== "")
-						.map(f => [excludedFolderKey(f), f] as const),
-				).values(),
-			];
-		}
-		await this.plugin.persistData();
-		this.plugin.refreshBookshelfPanel();
-		// 只有列表变动才重绘设置页（重绘会把滚动位置带回顶部）；开关本身不用重绘 ——
-		// 状态已在控件上，描述里的条目数是次要信息，下次进设置页自然刷新。
-		if (next) this.renderSettings();
-	}
-
-	/** 设置页显示数据落点：把用户选中的外层目录和实际数据根同时写出来。 */
-	private dataFolderLabel(): string {
-		const selected = normalizeDataFolder(this.plugin.settings.dataFolder);
-		const data = `${dataRootOf(selected)}/${DATA_DIR_NAME}`;
-		return selected
-			? tf("dataLabelSelected", { from: selected, to: data })
-			: tf("dataLabelDefault", { path: data });
-	}
-
-	/** 切换数据落点：预检 → 确认 → 迁移 → 重建存储。书一律不搬。 */
-	private async chooseDataFolder(nextValue: string | null): Promise<void> {
-		const current = normalizeDataFolder(this.plugin.settings.dataFolder);
-		const next = normalizeDataFolder(nextValue);
-		if (current === next) return;
-		// 等首次读盘完成：迁移前要先 flush 去抖写入，而 flush 依赖存储已 init
-		await this.plugin.whenDataReady();
-		const plan = this.plugin.planDataFolder(next);
-		if (plan.collisions.length) {
-			const example = plan.collisions[0] ?? "";
-			new Notice(tf("dataCollisionNotice", { count: plan.collisions.length, example }));
-			return;
-		}
-		// 没有可搬的文件（新库 / 已经手工搬过）：直接切落点，不弹确认框
-		if (!plan.moves.length) {
-			const result = await this.plugin.applyDataFolder(next, { migrate: false });
-			this.renderSettings();
-			new Notice(result.ok
-				? tf("dataSetNoMigrate", { path: `${dataRootOf(next)}/${DATA_DIR_NAME}` })
-				: result.error ?? t("dataSwitchFailed"));
-			return;
-		}
-
-		const switchOnly = async (): Promise<void> => {
-			const result = await this.plugin.applyDataFolder(next, { migrate: false });
-			this.renderSettings();
-			new Notice(result.ok
-				? tf("dataSetLeaveBehind", {
-					path: `${dataRootOf(next)}/${DATA_DIR_NAME}`,
-					count: plan.moves.length,
-					from: plan.from,
-				})
-				: result.error ?? t("dataSwitchFailed"));
-		};
-
-		new DataFolderMigrationModal(
-			this.app,
-			plan,
-			async () => {
-				const result = await this.plugin.applyDataFolder(next, { migrate: true });
-				if (!result.ok) {
-					new Notice(result.error ?? t("dataMigrateFailed"));
-					return false;
-				}
-				this.renderSettings();
-				new Notice(tf("dataMigratedDone", {
-					count: result.moved,
-					path: `${dataRootOf(next)}/${DATA_DIR_NAME}`,
-				}));
-				return true;
-			},
-			switchOnly,
-		).open();
-	}
-
-	/** 设置层的资源入口；实际启用/移除/删除逻辑统一在插件层执行。 */
-	private resourceRow(kind: SharedResourceKind, label: string, description: string): UNreaderSettingBlock {
-		const count = this.plugin.resourceStore?.list(kind).length ?? 0;
-		return {
-			kind: "row",
-			name: label,
-			desc: tf("resCountDesc", { desc: description, count }),
-			render: setting => {
-				setting.addButton(button =>
-					button.setButtonText(t("resManage")).onClick(() => {
-						void this.plugin.openResourceManager(kind, () => this.renderSettings());
-					}),
-				);
-			},
-		};
-	}
-
-	/** 把日志报告写到库根目录 `unreader-debug-log-<时间戳>.txt`（重名自动加序号）。
-	 *  实现收敛在 `core/debugReport.ts` —— 命令「导出诊断日志」共用同一份，避免
-	 *  两处各写一份后漂移（漂移的后果是「报告写到别处 / 覆盖上一份」，恰好发生在
-	 *  最需要证据的时候）。 */
 	private saveReportToVault(): Promise<string> {
 		return saveDebugReportToVault(this.app);
-	}
-}
-
-class DataFolderMigrationModal extends UnreaderModal {
-	private busy = false;
-
-	constructor(
-		app: App,
-		private plan: LibraryMigrationPlan,
-		private onConfirm: () => Promise<boolean>,
-		private onSwitchOnly: () => Promise<void>,
-	) {
-		super(app);
-	}
-
-	onOpen(): void {
-		this.titleEl.setText(t("migrateModalTitle"));
-		this.contentEl.createEl("p", {
-			text: tf("migrateModalLead", {
-				count: this.plan.moves.length,
-				from: this.plan.from,
-				to: this.plan.to,
-				data: DATA_DIR_NAME,
-			}),
-		});
-		this.contentEl.createEl("p", { text: tf("migrateModalBody", { data: DATA_DIR_NAME }) });
-
-		// 让用户看清要动的是哪些文件，别盲确认。
-		const preview = this.plan.moves.slice(0, 12);
-		if (preview.length) {
-			const list = this.contentEl.createEl("ul", { cls: "unreader-migration-list" });
-			for (const move of preview) list.createEl("li", { text: move.from });
-			if (this.plan.moves.length > preview.length) {
-				list.createEl("li", { text: tf("migrateModalMore", { count: this.plan.moves.length - preview.length }) });
-			}
-		}
-
-		const buttons = this.contentEl.createDiv({ cls: "modal-button-container" });
-		const cancel = buttons.createEl("button", { text: t("cancel") });
-		const switchOnly = buttons.createEl("button", { text: t("migrateSwitchOnly") });
-		const confirm = buttons.createEl("button", { text: t("migrateAndSwitch"), cls: "mod-cta" });
-		cancel.addEventListener("click", () => this.close());
-		switchOnly.addEventListener("click", () => {
-			void (async (): Promise<void> => {
-				if (this.busy) return;
-				this.busy = true;
-				switchOnly.disabled = true;
-				confirm.disabled = true;
-				await this.onSwitchOnly();
-				this.close();
-			})();
-		});
-		confirm.addEventListener("click", () => {
-			void (async (): Promise<void> => {
-				if (this.busy) return;
-				this.busy = true;
-				cancel.disabled = true;
-				confirm.disabled = true;
-				confirm.setText(t("migrateInProgress"));
-				if (await this.onConfirm()) this.close();
-				else {
-					this.busy = false;
-					cancel.disabled = false;
-					confirm.disabled = false;
-					confirm.setText(t("migrateAndSwitch"));
-				}
-			})();
-		});
-	}
-}
-
-/** 书架排除文件夹选择器：只列库内目录，已经排除的不再出现（避免重复条目）。
- *  **库根不在列**：选中它等于把整库排除、书架瞬间空掉 —— 那不是「排除文件夹」的意图，
- *  真要做也不该从一个下拉里一步达成（与 `DataFolderModal` 挡住库根同一个道理）。 */
-class ExcludedFolderModal extends FuzzySuggestModal<TFolder> {
-	constructor(
-		app: App,
-		private taken: Set<string>,
-		private onChoose: (path: string) => void,
-	) {
-		super(app);
-		this.setPlaceholder(t("pickExcludedFolder"));
-	}
-
-	getItems(): TFolder[] {
-		const root = this.app.vault.getRoot();
-		return this.app.vault
-			.getAllLoadedFiles()
-			.filter((item): item is TFolder => item instanceof TFolder && item !== root)
-			.filter(folder => !this.taken.has(excludedFolderKey(folder.path)))
-			.sort((a, b) => a.path.localeCompare(b.path));
-	}
-
-	getItemText(folder: TFolder): string {
-		return folder.path;
-	}
-
-	onChooseItem(folder: TFolder): void {
-		this.onChoose(folder.path);
-	}
-}
-
-/** 数据文件夹选择器：选择的是外层目录，实际数据固定落在其下的 `UNreader/Data/`。 */
-class DataFolderModal extends FuzzySuggestModal<TFolder> {	constructor(
-		app: App,
-		private onChoose: (path: string | null) => void,
-	) {
-		super(app);
-		this.setPlaceholder(tf("pickDataFolder", { root: DEFAULT_ROOT, data: DATA_DIR_NAME }));
-	}
-
-	getItems(): TFolder[] {
-		const root = this.app.vault.getRoot();
-		const folders = this.app.vault
-			.getAllLoadedFiles()
-			.filter((item): item is TFolder => item instanceof TFolder && item !== root)
-			// 排除当前数据根自身及其内部：把数据落点选进自己的数据目录只会套娃
-			// （`UNreader/Data` → `UNreader/Data/Data`），没有任何合理用法。
-			.filter(folder => folder.path !== UNREADER_ROOT && !folder.path.startsWith(`${UNREADER_ROOT}/`))
-			.sort((a, b) => a.path.localeCompare(b.path));
-		return [root, ...folders];
-	}
-
-	getItemText(folder: TFolder): string {
-		if (folder === this.app.vault.getRoot()) {
-			return tf("pickRootDefault", { path: `${DEFAULT_ROOT}/${DATA_DIR_NAME}` });
-		}
-		return tf("pickRootTarget", {
-			path: folder.path,
-			to: dataRootOf(folder.path),
-			data: DATA_DIR_NAME,
-		});
-	}
-
-	onChooseItem(folder: TFolder): void {
-		const path = folder === this.app.vault.getRoot() ? null : normalizeDataFolder(folder.path);
-		this.onChoose(path);
-	}
-}
-
-/** 命令选择器的一行：完整命令 id + 显示名。 */
-interface CommandPick {
-	id: string
-	name: string
-}
-
-/** 命令选择器：列出 Obsidian 当前注册的全部命令（核心 + 各插件），供自定义按钮绑定。
- *  已绑定过的命令默认仍列出（允许同一命令只放一个位置时重建），但选择时由调用方查重并提示；
- *  默认按使用场景排列并在组内按显示名排序，搜索文本同时覆盖命令名与 id。 */
-export class CommandPickerModal extends FuzzySuggestModal<CommandPick> {
-	private readonly items: CommandPick[];
-	private readonly taken: Set<string>;
-
-	constructor(
-		app: App,
-		existing: CustomButton[] | undefined,
-		private readonly onChoose: (pick: CommandPick) => void,
-	) {
-		super(app);
-		this.setPlaceholder(t("pickCommand"));
-		this.taken = new Set((existing ?? []).map(b => b.commandId));
-		const taken = this.taken;
-		const raw = CommandPickerModal.listCommands(app);
-		const daily = [
-			"open-reader", "open-book", "toggle-toc", "toggle-annotations", "toggle-bookshelf",
-			"toggle-feeds", "add-bookmark", "translate-selection", "toggle-appearance",
-			"toggle-full-immersion", "toggle-md-immersion",
-		];
-		const management = ["open-next-unread-feed", "refresh-feeds", "add-feed"];
-		const diagnostics = ["snapshot-neighbor-ui", "export-debug-log"];
-		this.items = raw
-			.filter(c => c.id && c.name)
-			// 默认先列日常阅读，再列订阅管理，最后列诊断；其它插件命令仍按名称排列。
-			// FuzzySuggestModal 输入搜索词后会按匹配度展示，下面的顺序只用于默认列表/同分项。
-			.sort((a, b) => {
-				const order = (id: string): number => {
-					if (!id.startsWith("unreader:")) return 100;
-					const shortId = id.slice("unreader:".length);
-					const dailyIndex = daily.indexOf(shortId);
-					if (dailyIndex >= 0) return dailyIndex;
-					if (shortId.startsWith("highlight-selection-")) return daily.indexOf("translate-selection") + 0.5;
-					const managementIndex = management.indexOf(shortId);
-					if (managementIndex >= 0) return 20 + managementIndex;
-					const diagnosticsIndex = diagnostics.indexOf(shortId);
-					if (diagnosticsIndex >= 0) return 30 + diagnosticsIndex;
-					return 40;
-				};
-				return order(a.id) - order(b.id)
-					|| a.name.localeCompare(b.name, getLang() === "zh" ? "zh-Hans-CN" : "en");
-			})
-			// 已绑定的沉到列表末尾但不隐藏：用户看得见「哪些已加过」，选择时再查重拒绝
-			.sort((a, b) => Number(taken.has(a.id)) - Number(taken.has(b.id)));
-	}
-
-	private static listCommands(app: App): CommandPick[] {
-		const cmds = (app as unknown as {
-			commands?: {
-				listCommands?: () => Array<{ id: string; name: string }>;
-				commands?: Record<string, { name?: string }>;
-			};
-		}).commands;
-		try {
-			if (typeof cmds?.listCommands === "function") {
-				return cmds.listCommands().map(c => ({ id: c.id, name: c.name ?? c.id }));
-			}
-		} catch { /* 退回字典 */ }
-		return Object.entries(cmds?.commands ?? {}).map(([id, c]) => ({ id, name: c?.name ?? id }));
-	}
-
-	getItems(): CommandPick[] {
-		return this.items;
-	}
-
-	getItemText(item: CommandPick): string {
-		return `${item.name} ${item.id}`;
-	}
-
-	renderItem(item: CommandPick, el: HTMLElement): void {
-		const used = this.taken.has(item.id);
-		el.createDiv({ text: item.name, cls: "suggestion-content" });
-		el.createDiv({
-			cls: "suggestion-flair unreader-command-flair",
-			text: used ? tf("cmdFlairAdded", { id: item.id }) : item.id,
-		});
-	}
-
-	onChooseItem(item: CommandPick): void {
-		if (this.taken.has(item.id)) {
-			new Notice(t("cmdAlreadyBound"));
-			return;
-		}
-		this.onChoose(item);
 	}
 }

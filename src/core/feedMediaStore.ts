@@ -3,7 +3,13 @@ import * as debugLog from "./debugLog";
 import { downloadWithReferer } from "./httpDownload";
 import { normalizeHttpUrl, stableHash } from "./feedUtils";
 
+export type CacheKind = "image" | "media";
+function cacheKind(type: string): CacheKind {
+	return /^(?:audio|video)\//i.test(type) || type === "application/octet-stream" ? "media" : "image";
+}
+
 interface MediaRecord {
+	kind?: CacheKind
 	key: string
 	url: string
 	type: string
@@ -77,10 +83,17 @@ export class FeedMediaStore {
 	/** 正在下载的 objectUrl 任务（按 key 去重），见 objectUrl。 */
 	private inflightUrls = new Map<string, Promise<string>>();
 
-	constructor(private limits?: () => { imageCacheMb: number; mediaCacheMb: number }) {}
+	private readonly prefix: string;
+	constructor(private limits?: () => { imageCacheMb: number; mediaCacheMb: number }, scope = "") {
+		this.prefix = scope ? encodeURIComponent(scope) + ":" : "";
+	}
+
+	private owns(key: string, legacy = false): boolean {
+		return legacy || !this.prefix ? !key.includes(":") : key.startsWith(this.prefix);
+	}
 
 	async get(url: string): Promise<Blob | null> {
-		const key = stableHash(url);
+		const key = this.prefix + stableHash(url);
 		const mem = this.memory.get(key);
 		if (mem) {
 			await this.touch(mem);
@@ -91,15 +104,16 @@ export class FeedMediaStore {
 			const tx = db.transaction(STORE, "readwrite");
 			const done = txDone(tx);
 			const store = tx.objectStore(STORE);
-			const record = await requestResult(store.get(key) as IDBRequest<MediaRecord | undefined>);
-			if (record?.blob) {
+			const record = await requestResult(store.get(key) as IDBRequest<MediaRecord | undefined>)
+				?? (this.prefix ? await requestResult(store.get(stableHash(url)) as IDBRequest<MediaRecord | undefined>) : undefined);
+			if (record?.blob && record.key === key) {
 				record.updatedAt = Date.now();
 				store.put(record);
 			}
 			await done;
 			db.close();
 			if (record?.blob) {
-				this.memory.set(key, record);
+				if (record.key === key) this.memory.set(key, record);
 				return record.blob;
 			}
 		} catch { /* IndexedDB 不可用时退回网络 */ }
@@ -122,17 +136,19 @@ export class FeedMediaStore {
 
 	/** 同步判断当前会话中是否已有缓存；用于侧栏按钮初值，不等待 IndexedDB。 */
 	isCached(url: string): boolean {
-		return this.memory.has(stableHash(url)) || this.sessionUrls.has(stableHash(url));
+		return this.memory.has(this.prefix + stableHash(url)) || this.sessionUrls.has(this.prefix + stableHash(url));
 	}
 
 	/** 异步查询持久化缓存；用于侧栏显示重启前已经下载的播客。 */
 	async has(url: string): Promise<boolean> {
 		if (this.isCached(url)) return true;
-		const key = stableHash(url);
+		const key = this.prefix + stableHash(url);
 		try {
 			const db = await openDb();
 			const tx = db.transaction(STORE, "readonly");
-			const record = await requestResult(tx.objectStore(STORE).get(key) as IDBRequest<MediaRecord | undefined>);
+			const store = tx.objectStore(STORE);
+			const record = await requestResult(store.get(key) as IDBRequest<MediaRecord | undefined>)
+				?? (this.prefix ? await requestResult(store.get(stableHash(url)) as IDBRequest<MediaRecord | undefined>) : undefined);
 			db.close();
 			return !!record?.blob;
 		} catch {
@@ -140,9 +156,9 @@ export class FeedMediaStore {
 		}
 	}
 
-	async put(url: string, blob: Blob, type = blob.type): Promise<void> {
-		const key = stableHash(url);
-		const record: MediaRecord = { key, url, type, blob, size: blob.size, updatedAt: Date.now() };
+	async put(url: string, blob: Blob, type = blob.type, kind = cacheKind(type)): Promise<void> {
+		const key = this.prefix + stableHash(url);
+		const record: MediaRecord = { key, url, type, kind, blob, size: blob.size, updatedAt: Date.now() };
 		this.memory.set(key, record);
 		try {
 			const db = await openDb();
@@ -150,18 +166,18 @@ export class FeedMediaStore {
 			tx.objectStore(STORE).put(record);
 			await txDone(tx);
 			db.close();
-			await this.prune(type);
+			await this.prune(kind);
 		} catch { /* 缓存失败不影响在线播放 */ }
 	}
 
-	async fetchAndPut(url: string, limit = IMAGE_LIMIT, referer?: string): Promise<Blob | null> {
+	async fetchAndPut(url: string, limit = IMAGE_LIMIT, referer?: string, kind: CacheKind = "image"): Promise<Blob | null> {
 		if (limit <= 0) return null;
 		const cached = await this.get(url);
 		if (cached) return cached;
 		// 实际网络请求走全局并发闸；失败（503/限流/瞬时网络）退避后重试一轮。
 		// 旧口径是「一次失败即当次永久放弃」，列表批量取首图时会因此大面积缺图。
 		for (let attempt = 0; attempt <= NET_RETRY; attempt++) {
-			const blob = await withNetworkSlot(() => this.fetchOnce(url, limit, referer));
+			const blob = await withNetworkSlot(() => this.fetchOnce(url, limit, referer, kind));
 			if (blob) return blob;
 			if (attempt < NET_RETRY) await new Promise(r => window.setTimeout(r, NET_RETRY_DELAY));
 		}
@@ -170,7 +186,7 @@ export class FeedMediaStore {
 
 	/** 单次实际取图：requestUrl 主通道（自动跟随重定向）→ 带 Referer 兜底通道。
 	 *  调用方负责并发闸与重试；这里只做「一次尝试」，任何失败都返回 null。 */
-	private async fetchOnce(url: string, limit: number, referer?: string): Promise<Blob | null> {
+	private async fetchOnce(url: string, limit: number, referer: string | undefined, kind: CacheKind): Promise<Blob | null> {
 		try {
 			// 这里不能给 requestUrl 设 Referer：Obsidian 会拦截带 Referer 的请求
 			// （net::ERR_BLOCKED_BY_CLIENT），「Referer 为空即 403」的图床靠下方兜底通道。
@@ -182,7 +198,7 @@ export class FeedMediaStore {
 				&& response.arrayBuffer.byteLength <= limit) {
 				const type = response.headers["content-type"] ?? response.headers["Content-Type"] ?? "application/octet-stream";
 				const blob = new Blob([response.arrayBuffer], { type });
-				await this.put(url, blob, type);
+				await this.put(url, blob, type, kind);
 				return blob;
 			}
 		} catch (error) {
@@ -196,7 +212,7 @@ export class FeedMediaStore {
 			const fallback = await downloadWithReferer(url, referer, { maxBytes: limit });
 			if (fallback) {
 				const blob = new Blob([fallback.arrayBuffer], { type: fallback.contentType || "application/octet-stream" });
-				await this.put(url, blob, blob.type);
+				await this.put(url, blob, blob.type, kind);
 				return blob;
 			}
 		}
@@ -204,7 +220,7 @@ export class FeedMediaStore {
 	}
 
 	async objectUrl(url: string, allowFetch = true, limit = IMAGE_LIMIT, referer?: string): Promise<string> {
-		const key = stableHash(url);
+		const key = this.prefix + stableHash(url);
 		const existing = this.sessionUrls.get(key);
 		if (existing) return existing;
 		// in-flight 去重：同一 URL 并发调用（列表与 prepare 同时、或多张卡片同图）复用同一请求，
@@ -232,7 +248,7 @@ export class FeedMediaStore {
 
 	async downloadMedia(url: string, maxBytes = MEDIA_LIMIT): Promise<boolean> {
 		if (maxBytes <= 0) return false;
-		return !!(await this.fetchAndPut(url, maxBytes));
+		return !!(await this.fetchAndPut(url, maxBytes, undefined, "media"));
 	}
 
 	async prepareArticleHtml(html: string, baseUrl: string, cacheImages: boolean): Promise<string> {
@@ -265,22 +281,21 @@ export class FeedMediaStore {
 		return doc.body.innerHTML;
 	}
 
-	private cacheLimitBytes(type: string): number {
+	private cacheLimitBytes(kind: CacheKind): number {
 		const limits = this.limits?.() ?? { imageCacheMb: 100, mediaCacheMb: 500 };
-		const isMedia = /^(?:audio|video)\//i.test(type) || type === "application/octet-stream";
+		const isMedia = kind === "media";
 		const mb = isMedia ? limits.mediaCacheMb : limits.imageCacheMb;
 		return Math.max(0, Number(mb) || 0) * 1024 * 1024;
 	}
 
-	private async prune(incomingType: string): Promise<void> {
+	private async prune(incomingType: CacheKind): Promise<void> {
 		const maxBytes = this.cacheLimitBytes(incomingType);
 		try {
 			const db = await openDb();
 			const tx = db.transaction(STORE, "readonly");
 			const records = await requestResult(tx.objectStore(STORE).getAll() as IDBRequest<MediaRecord[]>);
 			db.close();
-			const mediaKind = (type: string): boolean => /^(?:audio|video)\//i.test(type) || type === "application/octet-stream";
-			const sameKind = records.filter(record => mediaKind(record.type) === mediaKind(incomingType));
+			const sameKind = records.filter(record => this.owns(record.key) && (record.kind ?? cacheKind(record.type)) === incomingType);
 			if (maxBytes <= 0) {
 				await this.deleteRecords(sameKind);
 				return;
@@ -318,16 +333,50 @@ export class FeedMediaStore {
 		} catch { /* IndexedDB 不可用时仅清理内存态 */ }
 	}
 
-	async clear(): Promise<void> {
-		this.releaseSessionUrls();
-		this.memory.clear();
+	// 旧版缓存没有库标识，继续允许按原网址读取，但清理时必须单独确认。
+	async usage(): Promise<Record<CacheKind | "legacy", number>> {
+		const totals = { image: 0, media: 0, legacy: 0 };
+		await this.scan(record => {
+			if (this.owns(record.key)) totals[record.kind ?? cacheKind(record.type)] += record.size;
+			else if (this.owns(record.key, true)) totals.legacy += record.size;
+			return false;
+		}, false);
+		return totals;
+	}
+
+	private async scan(remove: (record: MediaRecord) => boolean, write: boolean): Promise<void> {
+		const db = await openDb();
 		try {
-			const db = await openDb();
-			const tx = db.transaction(STORE, "readwrite");
-			tx.objectStore(STORE).clear();
-			await txDone(tx);
-			db.close();
-		} catch { /* ignore */ }
+			const tx = db.transaction(STORE, write ? "readwrite" : "readonly");
+			const done = txDone(tx);
+			const req = tx.objectStore(STORE).openCursor();
+			req.onsuccess = () => {
+				const cursor = req.result;
+				if (!cursor) return;
+				if (remove(cursor.value as MediaRecord)) cursor.delete();
+				cursor.continue();
+			};
+			await done;
+		} finally { db.close(); }
+	}
+
+	async clear(kind?: CacheKind | "legacy"): Promise<void> {
+		const matches = (record: MediaRecord): boolean => this.owns(record.key, kind === "legacy")
+			&& (!kind || kind === "legacy" || (record.kind ?? cacheKind(record.type)) === kind);
+		const keys = new Set<string>();
+		await this.scan(record => {
+			if (!matches(record)) return false;
+			keys.add(this.prefix + stableHash(record.url));
+			return true;
+		}, true);
+		for (const record of this.memory.values()) if (matches(record)) keys.add(record.key);
+		for (const key of keys) {
+			if (kind === "legacy" && this.memory.has(key)) continue;
+			this.memory.delete(key);
+			const url = this.sessionUrls.get(key);
+			if (url) URL.revokeObjectURL(url);
+			this.sessionUrls.delete(key);
+		}
 	}
 
 	releaseSessionUrls(): void {
