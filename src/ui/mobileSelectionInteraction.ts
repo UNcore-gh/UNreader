@@ -20,6 +20,7 @@ interface Options {
  enabled(): boolean;
  tools(target: Node): boolean;
  ended(): void;
+ onBodyTap?(): void;
  dismissOnTap?(): boolean;
  refreshed?(doc: Document): void;
  onDragVisibilityChange(active: boolean): void;
@@ -38,6 +39,7 @@ export class MobileSelectionInteractionController {
  private consumedPoint: { x: number; y: number } | null = null;
  private touchStream = false;
  constructor(private options: Options) {}
+ get adjustingRange(): boolean { return this.gesture?.changed ?? this.dragging; }
  get enabled(): boolean { return this.options.enabled(); }
  get active(): boolean { return this.options.enabled() && this.valid(); }
  private valid(): boolean {
@@ -159,7 +161,7 @@ export class MobileSelectionInteractionController {
    if (this.options.dismissOnTap?.() || (this.first && now - this.first.at <= 800 && Math.hypot(g.x - this.first.x, g.y - this.first.y) <= 32)) {
     this.end(true);
     this.consumeUntil = now + 700; this.consumedDoc = doc; this.consumedPoint = { x: g.x, y: g.y };
-   } else { this.first = { x: g.x, y: g.y, at: now }; this.restore(); }
+   } else { this.first = { x: g.x, y: g.y, at: now }; this.restore(); this.options.onBodyTap?.(); }
   };
   const pd = (e: PointerEvent) => {
    if (e.pointerType === 'mouse') { this.consumeUntil = 0; this.first = null; return; }

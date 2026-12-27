@@ -1,3 +1,4 @@
+import { bindSelectionAction, createSelectionIcon } from "./selectionAction";
 import { setIcon, Notice } from "obsidian";
 import { HIGHLIGHT_COLORS, highlightColorOf } from "../types";
 import type { AiToolEntry } from "../types";
@@ -6,8 +7,11 @@ import {
 	isPhoneSheet,
 	keyboardOpen,
 	localAnchor,
+	bindCommentGrowth,
+	fitCommentPanel,
 	phoneSheetBounds,
 	SelbarAiMenu,
+	syncPhoneSheetRail,
 	syncRowScrollHint,
 } from "./selectionToolbar";
 import {
@@ -84,6 +88,7 @@ export class HighlightPopover {
 
 	/** 把高亮编辑工具条接入侧边功能轨。DOM 只创建一次，显示期间挂进轨内、收起后归位。 */
 	setRailHost(host: HTMLElement | null): void {
+		if (host !== this.railHost) syncPhoneSheetRail(this.railHost, this.containerEl, null);
 		this.railHost = host;
 		this.syncRailMount();
 	}
@@ -182,8 +187,7 @@ export class HighlightPopover {
 			attr: { "aria-label": "复制高亮文字" },
 		});
 		setIcon(copyBtn, "copy");
-		copyBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(copyBtn, () => {
 			if (!this.target?.text) {
 				new Notice("无可复制的文本");
 				return;
@@ -202,8 +206,7 @@ export class HighlightPopover {
 				attr: { "aria-label": `高亮（${c.label}）`, "data-color": c.name },
 			});
 			dot.style.backgroundColor = highlightColorOf(c.name).replace(/[\d.]+\)$/, "1)");
-			dot.addEventListener("click", e => {
-				e.stopPropagation();
+			bindSelectionAction(dot, () => {
 				if (!this.target || this.target.color === c.name) return;
 				this.target.color = c.name;
 				this.barRow.querySelectorAll(".unreader-selbar-dot.is-active").forEach(el => el.removeClass("is-active"));
@@ -214,17 +217,9 @@ export class HighlightPopover {
 
 		this.scrollEl.createDiv({ cls: "unreader-selbar-divider" });
 
-		const commentBtn = this.scrollEl.createEl("button", {
-			cls: "unreader-selbar-btn unreader-selbar-comment-entry",
-			attr: {
-				type: "button",
-				"aria-label": "批注",
-				title: "批注",
-			},
-		});
+		const commentBtn = createSelectionIcon(this.scrollEl, "unreader-selbar-comment-entry", "批注");
 		setIcon(commentBtn, "message-square-plus");
-		commentBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(commentBtn, () => {
 			this.openCommentEditor();
 		});
 		this.commentBtn = commentBtn;
@@ -255,8 +250,7 @@ export class HighlightPopover {
 
 		const closeBtn = pinned.createDiv({ cls: "unreader-selbar-btn", attr: { "aria-label": "关闭" } });
 		setIcon(closeBtn, "x");
-		closeBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(closeBtn, () => {
 			this.hide();
 		});
 
@@ -312,6 +306,7 @@ export class HighlightPopover {
 			},
 		});
 		this.commentInput = ta;
+		bindCommentGrowth(ta, () => this.replaceWithFreshBounds());
 		ta.addEventListener("keydown", e => {
 			e.stopPropagation();
 			if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) this.submitComment();
@@ -360,12 +355,23 @@ export class HighlightPopover {
 		};
 		// 先按展开态排一次，再挂键盘订阅：focus 会拉起键盘 → 官方收缩容器 → 必须跟着重排
 		place();
-		window.requestAnimationFrame(() => {
-			place();
-			this.commentInput.focus();
+		const input = this.commentInput;
+		const win = input.ownerDocument.defaultView ?? window;
+		const focusIfOpen = () => {
+			if (this.commentOpen && this.commentInput === input && input.isConnected && input.ownerDocument.activeElement !== input) {
+				input.focus({ preventScroll: true });
+			}
+		};
+		// 在当前点按内聚焦，让系统键盘跟这一次手势一起启动。
+		focusIfOpen();
+		win.requestAnimationFrame(() => {
+			if (!this.commentOpen || this.commentInput !== input || !input.isConnected) return;
+			this.replaceWithFreshBounds();
+			focusIfOpen();
 		});
+		// 原生选区结束后焦点可能被书页接走，仅在这个编辑框仍打开时补一次。
+		win.setTimeout(focusIfOpen, 30);
 		this.watchGeometry();
-		window.setTimeout(() => this.commentInput.focus(), 30);
 	}
 
 	private syncCommentPresentation(): void {
@@ -374,24 +380,16 @@ export class HighlightPopover {
 		this.containerEl.toggleClass("is-phone-sheet", phone);
 		this.containerEl.toggleClass("is-keyboard-open", phone && keyboardOpen(doc));
 		if (this.commentInput) {
-			this.commentInput.rows = phone ? 1 : 4;
-			this.commentInput.placeholder = "写下你的批注…";
+			const rows = phone ? 1 : 4;
+			if (this.commentInput.rows !== rows) this.commentInput.rows = rows;
+			if (!this.commentInput.placeholder) this.commentInput.placeholder = "写下你的批注…";
 		}
 	}
 
-	/** 与 UNagent 同一套批注面板高度：标题行动作固定，textarea 吃掉剩余空间。 */
-	private fitCommentHeight(available: number): void {
-		const phone = this.containerEl.hasClass("is-phone-sheet");
-		const headH = this.commentWrap.querySelector<HTMLElement>(".unreader-comment-head")?.offsetHeight
-			?? (phone ? 44 : 32);
-		const chrome = headH + (phone ? 14 : 20);
-		const next = Math.max(44, Math.min(phone ? 240 : 200, Math.floor(available - chrome)));
-		this.commentInput.style.minHeight = `${phone ? 0 : Math.min(next, 96)}px`;
-		this.commentInput.style.maxHeight = `${next}px`;
-	}
-
-	/** 清掉 `fitCommentHeight` 写下的内联尺寸。 */
+	/** 清掉 `fitCommentPanel` 写下的内联尺寸。 */
 	private resetCommentMetrics(): void {
+		syncPhoneSheetRail(this.railHost, this.containerEl, null);
+		this.commentInput?.style.removeProperty("height");
 		this.commentInput?.style.removeProperty("min-height");
 		this.commentInput?.style.removeProperty("max-height");
 	}
@@ -439,11 +437,8 @@ export class HighlightPopover {
 			this.syncRailMount();
 			return;
 		}
-		this.containerEl.addClass("is-measuring");
+		if (!this.containerEl.hasClass("is-visible")) this.containerEl.addClass("is-measuring");
 		this.containerEl.addClass("is-visible");
-		void this.containerEl.offsetHeight;
-		let tw = this.containerEl.offsetWidth || 260;
-		let th = this.containerEl.offsetHeight || 44;
 		const doc = this.containerEl.ownerDocument;
 		const phone = isPhoneSheet(doc);
 		const hostEl = this.containerEl.parentElement;
@@ -451,15 +446,15 @@ export class HighlightPopover {
 			? phoneSheetBounds(hostEl, bounds)
 			: bounds;
 		if (this.commentOpen) {
-			this.fitCommentHeight(layoutBounds.height);
-			th = this.containerEl.offsetHeight || th;
-			tw = this.containerEl.offsetWidth || tw;
+			this.syncCommentPresentation();
+			fitCommentPanel(this.containerEl, this.commentInput, layoutBounds.height);
 		}
+		const tw = this.containerEl.offsetWidth || 260;
+		let th = this.containerEl.offsetHeight || 44;
 		this.containerEl.removeClass("is-measuring");
 		const anchor = localAnchor(anchorRect, hostEl);
 		const place = (): { left: number; top: number; origin: string } => {
 			if (this.commentOpen) {
-				this.syncCommentPresentation();
 				if (phone) {
 					const width = Math.max(0, layoutBounds.width);
 					this.containerEl.style.width = `${width}px`;
@@ -492,13 +487,14 @@ export class HighlightPopover {
 			}, this.containerEl.ownerDocument);
 			if (ceiling !== null) {
 				const height = Math.max(0, Math.min(bounds.height, ceiling - host.top - (bounds.top ?? 0)));
-				this.fitCommentHeight(height);
+				fitCommentPanel(this.containerEl, this.commentInput, height);
 				th = this.containerEl.offsetHeight || th;
 				placement = placeAnchoredPanel(anchor, { width: tw, height: th }, { ...bounds, height }, { gap: 8, margin: 8 });
 			}
 		}
 		this.containerEl.style.left = `${placement.left}px`;
 		this.containerEl.style.top = `${placement.top}px`;
+		if (this.commentOpen) syncPhoneSheetRail(this.railHost, this.containerEl, phone ? placement.top : null);
 		this.containerEl.style.transformOrigin = placement.origin;
 		this.containerEl.addClass("is-visible");
 	}

@@ -12,6 +12,7 @@ import { excludedFolderKey, normalizeExcludedFolder } from "./core/bookExclusion
 import type { SharedResource, SharedResourceKind } from "./core/resourceStore";
 import type { LibraryMigrationPlan } from "./core/libraryMigration";
 import { openExternalLink } from "./core/externalLink";
+import { writeClipboardText } from "./core/domRealm";
 import { t, tf, getLang, normalizeLangPref, type LangPref } from "./core/i18n";
 
 /** 反馈渠道（与 UNmemos 同一套联系方式） */
@@ -520,8 +521,8 @@ export class UNreaderSettingTab extends PluginSettingTab {
 					return;
 				}
 				try {
-					await navigator.clipboard.writeText(debugLog.buildReport());
-					new Notice(t("diagLogCopied"));
+					if (await writeClipboardText(debugLog.buildReport(), this.containerEl)) new Notice(t("diagLogCopied"));
+					else new Notice(t("copyFailed"));
 				} catch {
 					new Notice(t("copyFailed"));
 				}

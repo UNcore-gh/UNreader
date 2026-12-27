@@ -18,6 +18,7 @@ import { ReaderSearchPanel, searchExcerpt, type ReaderSearchEvent, type ReaderSe
 import type { NativeSidebarContext } from "./sidePanels";
 import { NativeChromeGate } from "./nativeChromeGate";
 import { hasCoreModal } from "../core/modalFocusGate";
+import { nativeChromeGeometrySignature } from "./keyboardInset";
 
 const EMPTY = (): AnnotationFileData => ({ highlights: [], bookmarks: [] });
 const EMBED = ".pdf-embed[src]";
@@ -555,6 +556,7 @@ class PdfTab {
 	private readonly rail: ReaderRailController;
 	private readonly search: ReaderSearchPanel;
 	private readonly bodyObserver: MutationObserver;
+	private nativeChromeSignature = "";
 	private readonly toolbar: SelectionToolbar;
 	private readonly popover: HighlightPopover;
 	private readonly notesBtn: HTMLElement;
@@ -617,6 +619,7 @@ class PdfTab {
 		this.fill = this.chrome.createDiv({ cls: "unreader-progress" }).createDiv({ cls: "unreader-progress-fill" });
 		const rails = this.chrome.createDiv({ cls: "unreader-pdf-rails" });
 		rails.append(this.nav.actionsEl, this.nav.navEl);
+		this.nav.watchKeyboard(rails);
 		this.search = new ReaderSearchPanel({
 			placeholder: "搜索 PDF 正文与批注…",
 			sources: () => [this.annotationSearchSource(), this.pdfTextSearchSource()],
@@ -784,9 +787,10 @@ class PdfTab {
 		this.host.ownerDocument.addEventListener("pointerdown", this.onShotPointerDown, { signal, capture: true });
 		this.host.ownerDocument.addEventListener("pointermove", this.onShotPointerMove, { signal, capture: true });
 		this.host.ownerDocument.addEventListener("pointerup", this.onShotPointerUp, { signal, capture: true });
-		this.scrollTarget.addEventListener("pointerdown", () => {
+		this.scrollTarget.addEventListener("pointerdown", event => {
 			this.pointerBusy = true;
-			this.toolbar.hide();
+			// 触摸可能是调整原生选区手柄。确认点了空白后再收口。
+			if (event.pointerType !== "touch" || !this.captured || this.toolbar.isCommentOpen) this.toolbar.hide();
 			this.popover.hide();
 		}, { signal });
 		this.scrollTarget.addEventListener("click", event => this.onClick(event), { signal });
@@ -812,9 +816,19 @@ class PdfTab {
 		this.host.ownerDocument.defaultView?.addEventListener("popstate", () => this.leaveImmersion(), { signal });
 		this.size = new ResizeObserver(() => { this.syncChromeTop(); this.queueProgress(true); this.redraw(); });
 		this.size.observe(this.host);
-		// 官方移动端导航条靠 `body.is-hidden-nav` 开关：它一出现/消失，灯绳的让位量就变了。
-		this.bodyObserver = new MutationObserver(() => this.syncChromeTop());
-		this.bodyObserver.observe(this.host.ownerDocument.body, { attributes: true, attributeFilter: ["class"] });
+		// 官方移动端导航条靠 `body.is-hidden-nav` 开关；1.16 原生界面还会异步写头部/底栏
+		// 几何变量。任一变化都要重算灯绳与进度条，但忽略其它 body 样式写入。
+		const body = this.host.ownerDocument.body;
+		const chromeSignature = (): string =>
+			`${body.classList.contains("is-hidden-nav") ? "1" : "0"}|${nativeChromeGeometrySignature(this.host.ownerDocument)}`;
+		this.nativeChromeSignature = chromeSignature();
+		this.bodyObserver = new MutationObserver(() => {
+			const next = chromeSignature();
+			if (next === this.nativeChromeSignature) return;
+			this.nativeChromeSignature = next;
+			this.syncChromeTop();
+		});
+		this.bodyObserver.observe(body, { attributes: true, attributeFilter: ["class", "style"] });
 		const header = this.host.querySelector(":scope > .view-header");
 		// 同 syncChromeTop：`.pdf-toolbar` 在 `.view-content` 里，从 `.pdf-container` 查不到。
 		const nativeToolbar = this.host.querySelector(".pdf-toolbar");
@@ -1089,6 +1103,8 @@ class PdfTab {
 		this.chrome.style.setProperty("--unreader-rail-scale", String(appearance.railScale ?? 1));
 		this.nav.setRailVisible(appearance.showTocRail);
 		this.nav.setActionsVisible(appearance.normalModeShowToolbar);
+		this.chrome.toggleClass("normal-mode-full-hide-toolbar", appearance.normalModeFullHideToolbar === true);
+		this.chrome.toggleClass("normal-mode-full-hide-toc-rail", appearance.normalModeFullHideTocRail === true);
 		this.nav.setChapterProgressEnabled(appearance.chapterProgress);
 		this.chrome.classList.toggle("full-immersion-show-toc", appearance.fullImmersionShowTocRail);
 		this.chrome.classList.toggle("full-immersion-show-progress", appearance.fullImmersionShowChapterProgress);
@@ -1603,6 +1619,7 @@ class PdfTab {
 		if (!layer) return;
 		if (target?.closest("a, button, input, textarea, select, [role='button'], [contenteditable='true']")) return;
 		if (this.host.ownerDocument.getSelection()?.toString().trim()) return;
+		if (this.toolbar.visible) this.toolbar.hide();
 		// 截图标记与文字高亮共用一次命中测试：两者都靠覆盖层的 rect 判断，标记层本身
 		// `pointer-events:none`，不会抢走正文的点击。
 		const boxes = [...layer.querySelectorAll<HTMLElement>(".unreader-pdf-highlight, .unreader-pdf-shot")].reverse();

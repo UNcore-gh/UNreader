@@ -30,7 +30,7 @@ import { showFeedEntryMenu, showVaultFileMenu, type NativeSidebarContext } from 
 const HOVER_ANCHOR_FALLBACK_SIZE = "12px";
 
 /** 标注侧边栏展开时，按钮排贴到面板右缘的两条行内样式（提常量以过官方 lint）。 */
-const RAIL_SHIFTED_TRANSFORM = "translateX(0) translateY(-50%)";
+const RAIL_SHIFTED_TRANSFORM = "translateX(0)";
 const RAIL_SHIFTED_OPACITY = "0.9";
 
 /** 网页（本地 HTML）设备模式按钮的档位表：图标 + 无障碍名，按键查表（键集 = 全部档位，
@@ -123,12 +123,13 @@ import { followHeaderMotion } from "./headerMotion";
 import { hasCoreModal, watchCoreModal, blurIfFocusInside, focusModalPrimary, arbitrateReaderFocus } from "../core/modalFocusGate";
 import { bottomBarHiddenByUs, headerHiddenByUs, type ImmersiveNativeInputs } from "./nativeNavPolicy";
 import { scheduleBottomBandDiag, cancelBottomBandDiag } from "./bottomBandDiag";
-import { clampHeightToUsable, bottomBarOverlap, usableBottom } from "./keyboardInset";
+import { clampHeightToUsable, bottomBarOverlap, nativeChromeGeometrySignature, usableBottom } from "./keyboardInset";
 import type { Bounds } from "./floatingPlacement";
 import { idleYield } from "../core/idle";
 import { resolveRailBounds, RAIL_FREEZE_MS, MIN_RAIL_INSET } from "./railBounds";
 import { searchExcerpt } from "./readerSearch";
 import { nextNormalChromeTapAction } from "./chromeTap";
+import { eventDocumentOf } from "../core/domRealm";
 
 export const VIEW_TYPE_UNREADER = "unreader-view";
 
@@ -442,7 +443,7 @@ export class UNreaderView extends ItemView {
 	private themeRefreshTimer: number | null = null;
 
 	// 章节切换转场标志（按钮/键盘/边界直切的防抖）
-	private chapterTransitioning = false;
+	private chapterTransition: number | null = null;
 
 	// 正文搜索
 	private searchOpen = false;
@@ -670,6 +671,28 @@ export class UNreaderView extends ItemView {
 			};
 		}
 		return null;
+	}
+
+	/** UNbot 已接手这次书页选文。结束手柄恢复和临时摘录，不动高亮或评论数据。 */
+	releaseSelectionForAnnotation(bookPath: string, text: string, cfi?: string): void {
+		if (!Platform.isMobile || !this.contentEl.isConnected || this.isEditingComment() || this.footnoteBackdrop) return;
+		const current = this.getSelectionForExternal(true) ?? this.getSelectionForExternal();
+		if (!current || current.bookPath !== bookPath || current.text !== text || (current.cfi ?? "") !== (cfi ?? "")) return;
+		// 点宿主工具条时原生选区可能已经塌陷，仍需撤下可恢复的快照。
+		const doc = this.pendingSelection?.doc ?? this.liveSelectionDoc ?? this.adapter.getCurrentSectionDoc();
+		if (!doc || !this.chapterFrame(doc)) return;
+		const selection = doc.getSelection();
+		if (selection && !selection.isCollapsed && selection.rangeCount) {
+			if (selection.toString().replace(/\s+/g, " ").trim() !== text
+				|| (this.adapter.rangeCFI(doc, selection.getRangeAt(0)) ?? "") !== (cfi ?? "")) return;
+			selection.removeAllRanges();
+		}
+		this.mobileSelection.end();
+		this.pendingSelection = null;
+		this.lastExcerpt = null;
+		this.liveSelectionDoc = null;
+		this.selectionToolbar?.hide();
+		this.notifyLiveSelectionChange();
 	}
 
 	/** 直接读取章节原生选区。UNreader 自己的工具栏何时打开，不参与三方批注。 */
@@ -971,7 +994,7 @@ export class UNreaderView extends ItemView {
 				this.nativeHeaderSignature = next;
 				this.scheduleProgressTopResync();
 			});
-			this.nativeHeaderObserver.observe(ownerDoc.body, { attributes: true, attributeFilter: ["class"] });
+			this.nativeHeaderObserver.observe(ownerDoc.body, { attributes: true, attributeFilter: ["class", "style"] });
 		this.installNavForensics();
 		this.installCommentFocusForensics();
 
@@ -988,24 +1011,28 @@ export class UNreaderView extends ItemView {
 		//
 		// 取证（默认关，`debugLog` 关闭时零开销）：模态框出现时焦点在谁身上。
 		this.unwatchCoreModal = watchCoreModal(() => {
-			const ae = document.activeElement;
+			const ae = ownerDoc.activeElement;
 			debugLog.info("[focus] modal-open active=", ae ? `${ae.tagName}.${(ae as HTMLElement).className ?? ""}`.slice(0, 80) : "null",
-				"isFrame=", ae instanceof HTMLIFrameElement,
+				"isFrame=", ae?.tagName === "IFRAME",
 				"inStage=", !!(ae && this.containerEl?.contains(ae)));
 			this.relinquishReaderFocus();
-		});
+		}, ownerDoc);
 
 		// 上面那条只管「模态框出现的那一刻」。它开着**期间**的每一次焦点落地还要过一遍闭环
 		// —— 软键盘弹起引发的 resize 补载、目录跳转、`settleJump` 定时器…… 三十余条路径
 		// 都跑在开窗之后，而它们的汇合点（`focusContent` 等写入点）只堵得住「已知入口」。
 		// 这里不枚举入口，只回答一个事实：「焦点是不是进了阅读器」——是就还给弹窗。
 		// 判据见 core/modalFocusGate.arbitrateReaderFocus。
-		this.unarbitrateFocus = arbitrateReaderFocus(this.containerEl, document, (_ev, from) => {
+		this.unarbitrateFocus = arbitrateReaderFocus(this.containerEl, ownerDoc, (_ev, from) => {
 			debugLog.info("[focus] arbitrate ←", from.tagName, "-> modal");
 		});
 
 		// Cmd/Ctrl 状态同步到 engine，用于脚注 Cmd/Ctrl 点击直跳
 		const updateCommand = (e: KeyboardEvent): void => {
+			if (eventDocumentOf(e, this.containerEl.ownerDocument) !== this.containerEl.ownerDocument) {
+				this.adapter.commandPressed = false;
+				return;
+			}
 			this.adapter.commandPressed = e.metaKey || e.ctrlKey;
 		};
 		const clearCommand = (): void => { this.adapter.commandPressed = false; };
@@ -1016,11 +1043,14 @@ export class UNreaderView extends ItemView {
 		// 焦点在书页 iframe 内时按键不会冒泡到宿主 window，天然不会双触发；
 		// forwardKeyToHost 合成的事件带 __unreaderForwarded 标记，同样在此拦截防循环。
 		this.registerDomEvent(window, "keydown", (e: KeyboardEvent) => {
+			// 1.16 会把原生侧栏子窗口的键盘事件中继到主 window；那是在操作侧栏/设置，
+			// 不能触发本书的全沉浸退出、翻页或热键转发。
+			if (eventDocumentOf(e, this.containerEl.ownerDocument) !== this.containerEl.ownerDocument) return;
 			const ev = e as KeyboardEvent & { __unreaderForwarded?: boolean; __unreaderHandled?: boolean };
 			if (ev.__unreaderForwarded || ev.__unreaderHandled) return;
 			// Esc 退出全沉浸：核心模态框（命令面板/设置/快速切换）开着时**先放行**，
 			// 让官方 keymap 关掉弹窗（那一层才是用户此刻在操作的东西），再按一次才退模式。
-			if (e.key === "Escape" && this.fullImmersion && !hasCoreModal()) {
+			if (e.key === "Escape" && this.fullImmersion && !hasCoreModal(ownerDoc)) {
 				e.preventDefault();
 				this.exitFullImmersion();
 				return;
@@ -1032,7 +1062,7 @@ export class UNreaderView extends ItemView {
 			// 核心模态框（命令面板/快速切换/设置）开着时不翻页：焦点可能还没落到弹窗
 			// 输入框上（`activeElement == body`），此时方向键/空格会一路走到 handleKey
 			// 把书翻掉，而用户以为自己在操作弹窗。判据见 core/modalFocusGate。
-			if (hasCoreModal()) return;
+			if (hasCoreModal(ownerDoc)) return;
 			const ae = document.activeElement;
 			// 焦点在本视图外（其他插件面板/编辑器）时不劫持
 			if (ae && ae !== document.body && !this.containerEl.contains(ae)) return;
@@ -2494,60 +2524,24 @@ export class UNreaderView extends ItemView {
 		void this.transitionChapter(1);
 	}
 
-	private transitionTimer: number | null = null;
-	private transitionCleanupTimer: number | null = null;
-	private transitionSafetyTimer: number | null = null;
-
-		private async transitionChapter(dir: 1 | -1): Promise<void> {
-		if (this.chapterTransitioning) return;
+	private async transitionChapter(dir: 1 | -1): Promise<void> {
+		if (this.chapterTransition !== null) return;
 		const can = dir === 1 ? this.adapter.canGoNextSection() : this.adapter.canGoPrevSection();
 		if (!can) {
 			new Notice(dir === 1 ? "已经是最后一章" : "已经是第一章");
-			this.bodyEl.addClass("is-chapter-bounce");
-			if (this.transitionTimer) window.clearTimeout(this.transitionTimer);
-			this.transitionTimer = window.setTimeout(() => {
-				this.bodyEl.removeClass("is-chapter-bounce");
-				this.transitionTimer = null;
-			}, 520);
 			return;
 		}
-		if (this.transitionTimer) {
-			window.clearTimeout(this.transitionTimer);
-			this.transitionTimer = null;
-		}
-		if (this.transitionCleanupTimer) {
-			window.clearTimeout(this.transitionCleanupTimer);
-			this.transitionCleanupTimer = null;
-		}
-		this.chapterTransitioning = true;
-		// 安全网：任何路径（含 promise 永不 resolve 的异常）下，转场标志都必须快速复位，
-		// 否则卡死的标志会让后续所有「上一章/下一章」点击静默失效
-		if (this.transitionSafetyTimer) window.clearTimeout(this.transitionSafetyTimer);
-		this.transitionSafetyTimer = window.setTimeout(() => {
-			this.chapterTransitioning = false;
-			this.transitionSafetyTimer = null;
+		// 连续模式直接定位，没有转场动画。只在请求未完成时拦截重复操作。
+		// 超时后旧请求即使迟到，也不能解开下一次跳转的保护。
+		const guard = window.setTimeout(() => {
+			if (this.chapterTransition === guard) this.chapterTransition = null;
 		}, 2500);
-		this.bodyEl.addClass("is-chapter-transitioning");
-		this.bodyEl.toggleClass("is-transition-next", dir === 1);
-		this.bodyEl.toggleClass("is-transition-prev", dir === -1);
-		// 强制回流确保动效起手帧生效，避免与阻尼 transform 叠加导致的掉帧
-		void this.contentHost.offsetHeight;
-		const loadPromise = dir === 1 ? this.adapter.nextSection() : this.adapter.prevSection();
-		const animPromise = new Promise<void>(r => window.setTimeout(r, 320));
+		this.chapterTransition = guard;
 		try {
-			await Promise.all([loadPromise, animPromise]);
-			await new Promise<void>(r => window.requestAnimationFrame(() => window.requestAnimationFrame(() => r())));
+			await (dir === 1 ? this.adapter.nextSection() : this.adapter.prevSection());
 		} finally {
-			this.bodyEl.removeClass("is-transition-next");
-			this.bodyEl.removeClass("is-transition-prev");
-			this.transitionCleanupTimer = window.setTimeout(() => {
-				this.bodyEl.removeClass("is-chapter-transitioning");
-				this.chapterTransitioning = false;
-				if (this.transitionSafetyTimer) { window.clearTimeout(this.transitionSafetyTimer); this.transitionSafetyTimer = null; }
-				this.contentHost.style.removeProperty("transform");
-				this.contentHost.style.removeProperty("transition");
-				this.transitionCleanupTimer = null;
-			}, 360);
+			window.clearTimeout(guard);
+			if (this.chapterTransition === guard) this.chapterTransition = null;
 		}
 	}
 
@@ -3236,6 +3230,7 @@ export class UNreaderView extends ItemView {
 		void openUnagentSelectionChat(this.app, `翻译成${systemLanguageName()}，只输出译文，保留代码、公式、链接和专有名词。`, trimmed, {
 			quickComposer: this.plugin.settings.ai?.quickComposer,
 			signal: controller.signal,
+			task: { kind: "translate" },
 		})
 			.catch(error => {
 				if (!controller.signal.aborted) new Notice(error instanceof Error ? error.message : String(error));
@@ -3358,6 +3353,7 @@ export class UNreaderView extends ItemView {
 		// 点已有高亮弹出的浮窗与划词工具条共用同一套 AI 入口（SelbarAiMenu），名单同源同步
 		this.highlightPopover?.setAiTools(aiEntries);
 	}
+
 
 	/** 开合 AI 助手停靠面板；悬浮态下与外观面板互斥（同一侧空间，避免互相遮挡）。 */
 	toggleAIPanel(): void {
@@ -4187,6 +4183,7 @@ export class UNreaderView extends ItemView {
 		this.syncCustomButtons();
 		body.appendChild(this.sideNav.actionsEl);
 		body.appendChild(this.sideNav.navEl);
+		this.sideNav.watchKeyboard(body.closest<HTMLElement>(".workspace-leaf") ?? body);
 		this.sideNav.actionsEl.addEventListener("pointerdown", e => {
 			if (!this.rootEl?.hasClass("is-restoring")) return;
 			this.toolbarRevealedDuringLoad = true;
@@ -4432,7 +4429,11 @@ export class UNreaderView extends ItemView {
 		if (this.annotationsPanel) this.annotationsPanel.containerEl.style.backgroundColor = bg;
 		this.applyChapterProgressSetting();
 		// 浮动按钮框/目录条大小随外观/预设（CSS 尺寸全部按该倍率换算）
-		if (this.rootEl) this.rootEl.style.setProperty("--unreader-rail-scale", String(a.railScale ?? 1));
+		if (this.rootEl) {
+			this.rootEl.style.setProperty("--unreader-rail-scale", String(a.railScale ?? 1));
+			this.rootEl.toggleClass("normal-mode-full-hide-toolbar", a.normalModeFullHideToolbar === true);
+			this.rootEl.toggleClass("normal-mode-full-hide-toc-rail", a.normalModeFullHideTocRail === true);
+		}
 		// 「沉浸模式适配」随外观/预设：开关一变就要重估页首/底栏显隐与进度条让位
 		this.syncNativeNav("appearance");
 		// 标注卡片字体与书籍正文一致
@@ -5576,6 +5577,9 @@ export class UNreaderView extends ItemView {
 			// 上滑唤出的是**插件工具层**（chrome-hidden → 亮出工具栏）；Obsidian 的原生
 			// 页首/底栏**不能跟着一起出来** —— 用户 2026-09-20 的明确要求是
 			// 「向下滚动隐藏、向上滚动不出现，就像桌面端一样」。
+			// 开启「工具栏全隐藏 / 浮动目录条全隐藏」时，上滑只回到「常态收起」，
+			// 全隐藏 CSS 仍把对应元素彻底藏住（不再退回 6px 把手 / 淡化短横）；
+			// 必须点正文空白（chrome-revealed）才完整显示。
 			//
 			// ⚠️ **只靠「不复位 nativeScrollHidden」是不够的**（2026-09-23 修，用户报
 			// 「快速滑动时底栏弹出来、又被立刻藏回去，快速闪烁」）：判据 headerHiddenByUs
@@ -6251,7 +6255,16 @@ export class UNreaderView extends ItemView {
 			// 包含块，CSS 那侧 `top` 已从 `50dvh` 改成 `50%`（相对 leaf）。这里若还按视口
 			// 算 max-height，iPad 上 leaf 比视口矮（标签栏占掉一截），轨道就会按屏幕高度
 			// 撑开、比正文区还高，上留白被吃光 ⇒ 又是「上大下小」。
-			const railHeight = root.getBoundingClientRect().height || height;
+			const rootRect = root.getBoundingClientRect();
+			const railHeight = rootRect.height || height;
+			// 播放按钮在键盘或原生栏上方。直接量到播放条顶边，避免把底栏重复加进去。
+			const player = root.hasClass("has-podcast") ? this.podcastBarEl?.getBoundingClientRect() : null;
+			const playerInset = player?.height
+				? Math.max(0, Math.ceil((root.closest(".workspace-leaf")?.getBoundingClientRect().bottom ?? rootRect.bottom) - player.top))
+				: 0;
+			if (root.style.getPropertyValue("--ur-player-inset") !== `${playerInset}px`) {
+				root.style.setProperty("--ur-player-inset", `${playerInset}px`);
+			}
 			const navAvailable = Math.max(0, Math.floor(railHeight - 2 * MIN_RAIL_INSET));
 			if (root.style.getPropertyValue("--ur-nav-max-height") !== `${navAvailable}px`) {
 					root.setCssProps({ "--ur-nav-max-height": `${navAvailable}px` });
@@ -6870,9 +6883,11 @@ export class UNreaderView extends ItemView {
 	private nativeHeaderLayoutSignature(doc: Document): string {
 		const body = doc.body?.classList;
 		if (!body) return "";
-		return ["is-hidden-nav", "show-view-header", "is-floating-nav", "is-phone", "is-tablet", "is-mobile", "auto-full-screen"]
+		const classes = ["is-hidden-nav", "show-view-header", "is-floating-nav", "is-phone", "is-tablet", "is-mobile", "auto-full-screen"]
 			.map(name => body.contains(name) ? "1" : "0")
 			.join("");
+		// 原生界面异步写入头部/底栏几何，面板与进度条必须跟着这组值一起重测。
+		return `${classes}|${nativeChromeGeometrySignature(doc)}`;
 	}
 
 	/** 页首隐藏后进度条的落点：移动端取安全区（刘海 / 状态栏）下沿，
@@ -7837,7 +7852,7 @@ export class UNreaderView extends ItemView {
 			// 点击非高亮区域，若高亮气泡处于显示态则关闭（点击其他地方自动关闭）
 			if (this.highlightPopover?.visible) this.highlightPopover.hide();
 			// 模态框开着时不把焦点往书页里拉（同 focusContent 的判据，见 core/modalFocusGate）
-			if (!hasCoreModal()) doc.defaultView?.focus();
+			if (!hasCoreModal(doc)) doc.defaultView?.focus();
 		});
 		this.wireAnnotationHover(doc);
 		// mouseleave 不主动关闭原生弹窗，交由官方距离判定，避免移向弹窗时消失
@@ -8269,11 +8284,12 @@ export class UNreaderView extends ItemView {
 	 * `relinquishReaderFocus()`，判据见 core/modalFocusGate。 */
 	private returnFocusToHost(): void {
 		try {
-			if (hasCoreModal()) {
+			const readerDoc = this.contentEl?.ownerDocument ?? document;
+			if (hasCoreModal(readerDoc)) {
 				this.relinquishReaderFocus();
 				return;
 			}
-			const active = document.activeElement;
+			const active = readerDoc.activeElement;
 			if (active instanceof HTMLIFrameElement) {
 				this.mirrorHoldUntil = Date.now() + 1200;
 				active.blur();
@@ -8483,7 +8499,7 @@ export class UNreaderView extends ItemView {
 		// window，既到不了官方 keymap 也到不了那条兜底，用户按 Esc 毫无反应。
 		// 模态框开着时不抢（先让官方关掉弹窗，再按一次才退模式）。
 		if (e.key === "Escape") {
-			if (this.fullImmersion && !hasCoreModal()) {
+			if (this.fullImmersion && !hasCoreModal(this.contentEl?.ownerDocument ?? document)) {
 				e.preventDefault();
 				this.exitFullImmersion();
 			}

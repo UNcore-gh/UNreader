@@ -4,6 +4,7 @@ import { Notice } from "obsidian";
 import { AppearanceSettings, AppearancePreset, DEFAULT_APPEARANCE, normalizeHexColor, activeBackground, activeTextColor, activeTheme, activeBackgroundImage } from "../types";
 import { resolveAppearance } from "../core/engineAdapter";
 import { t, tf } from "../core/i18n";
+import { ownerDocumentOf, ownerWindowOf } from "../core/domRealm";
 
 /** 内置 lucide 图标（不依赖 Obsidian 图标注册表，保证全平台渲染）。
  *  用结构化 path/polyline 定义 + createElementNS 逐个建节点——不能用 svg.innerHTML：
@@ -35,9 +36,9 @@ const INLINE_ICON_DEFS: Record<string, { tag: string; attrs: Record<string, stri
 };
 
 /** 生成 lucide 风格的 inline SVG 图标元素（stroke=currentColor，随按钮颜色显隐） */
-function createInlineIcon(name: string, size = 14): SVGElement {
+function createInlineIcon(name: string, size = 14, ownerDocument: Document = document): SVGElement {
 	const ns = "http://www.w3.org/2000/svg";
-	const svg = document.createElementNS(ns, "svg");
+	const svg = ownerDocument.createElementNS(ns, "svg");
 	svg.setAttribute("viewBox", "0 0 24 24");
 	svg.setAttribute("width", String(size));
 	svg.setAttribute("height", String(size));
@@ -49,7 +50,7 @@ function createInlineIcon(name: string, size = 14): SVGElement {
 		// 尺寸/显示兜底交给 .unreader-inline-icon 类（规避全局 .svg-icon 规则把尺寸压成 0）
 	svg.setAttribute("class", "svg-icon unreader-inline-icon");
 	for (const part of INLINE_ICON_DEFS[name] ?? []) {
-		const el = document.createElementNS(ns, part.tag);
+		const el = ownerDocument.createElementNS(ns, part.tag);
 		for (const [k, v] of Object.entries(part.attrs)) el.setAttribute(k, v);
 		svg.appendChild(el);
 	}
@@ -118,6 +119,7 @@ export class AppearancePanel {
 	/** 当前生效预设 id（下拉框回显用） */
 	private activePresetId: string | null = null;
 	private ignoreOutsideUntil = 0;
+	private outsideDoc: Document | null = null;
 	/** 下一次 render 完成后要定位到的分组（仅由工具栏快捷按钮传入）。 */
 	private pendingScrollSection: AppearanceSection | null = null;
 
@@ -172,7 +174,8 @@ export class AppearancePanel {
 		this.render();
 		this.containerEl.addClass("is-open");
 		openFloatingPanel(this.containerEl, () => this.close());
-		document.addEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = ownerDocumentOf(this.containerEl);
+		this.outsideDoc.addEventListener("pointerdown", this.onDocPointerDown, true);
 		// 通知外部对齐定位（边框与右下按钮轨对齐）
 		this.onOpened();
 		// 通知宿主：功能轨上这枚按钮转「作用中」
@@ -184,7 +187,8 @@ export class AppearancePanel {
 		stopContentPopover(this.containerEl);
 		if (!this.containerEl.hasClass("is-open")) return;
 		this.containerEl.removeClass("is-open");
-		document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		(this.outsideDoc ?? ownerDocumentOf(this.containerEl)).removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = null;
 		// 通知宿主：按钮回到常态（面板自带关闭按钮 / 点外面 / 鼠标移开自动关都走这里）
 		this.onOpenChange(false);
 	}
@@ -473,6 +477,14 @@ export class AppearancePanel {
 			this.current.normalModeShowToolbar = DEFAULT_APPEARANCE.normalModeShowToolbar;
 			this.render();
 		}));
+		scrollEl.appendChild(this.buildToggleRow(t("apFullHideToolbar"), this.current.normalModeFullHideToolbar === true, v => {
+			this.current.normalModeFullHideToolbar = v;
+			this.emit({ normalModeFullHideToolbar: v });
+		}, () => {
+			this.emit({ normalModeFullHideToolbar: DEFAULT_APPEARANCE.normalModeFullHideToolbar });
+			this.current.normalModeFullHideToolbar = DEFAULT_APPEARANCE.normalModeFullHideToolbar;
+			this.render();
+		}));
 		scrollEl.appendChild(this.buildToggleRow(t("apScrollAutoHide"), this.current.normalModeScrollHide !== false, v => {
 			this.current.normalModeScrollHide = v;
 			this.emit({ normalModeScrollHide: v });
@@ -490,6 +502,17 @@ export class AppearancePanel {
 			this.current.showTocRail = DEFAULT_APPEARANCE.showTocRail;
 			this.render();
 		}));
+		const fullHideTocRow = this.buildToggleRow(t("apFullHideTocRail"), this.current.normalModeFullHideTocRail === true, v => {
+			this.current.normalModeFullHideTocRail = v;
+			this.emit({ normalModeFullHideTocRail: v });
+		}, () => {
+			this.emit({ normalModeFullHideTocRail: DEFAULT_APPEARANCE.normalModeFullHideTocRail });
+			this.current.normalModeFullHideTocRail = DEFAULT_APPEARANCE.normalModeFullHideTocRail;
+			this.render();
+		});
+		if (this.current.showTocRail !== true) fullHideTocRow.setAttr("data-disabled", "true");
+		(fullHideTocRow.querySelector("input[type=checkbox]"))?.toggleAttribute("disabled", this.current.showTocRail !== true);
+		scrollEl.appendChild(fullHideTocRow);
 		scrollEl.appendChild(this.buildToggleRow(t("apChapterProgress"), this.current.chapterProgress !== false, v => {
 			this.current.chapterProgress = v;
 			this.emit({ chapterProgress: v });
@@ -584,7 +607,7 @@ export class AppearancePanel {
 		const scrollTarget = this.pendingScrollSection;
 		this.pendingScrollSection = null;
 		if (scrollTarget) {
-			window.requestAnimationFrame(() => {
+			ownerWindowOf(this.containerEl).requestAnimationFrame(() => {
 				const section = this.containerEl.querySelector<HTMLElement>(`[data-appearance-section="${scrollTarget}"]`);
 				section?.scrollIntoView({ block: "start" });
 			});
@@ -738,7 +761,7 @@ export class AppearancePanel {
 		btn.title = tooltip;
 		// 内置 SVG 复位图标：不依赖 Obsidian 的 lucide 注册表（移动端部分图标未注册
 		// 会抛错回退到不可见的 unicode），保证全平台都能看到图标
-		btn.appendChild(createInlineIcon("rotate-ccw"));
+		btn.appendChild(createInlineIcon("rotate-ccw", 14, ownerDocumentOf(this.containerEl)));
 		btn.addEventListener("click", e => {
 			e.preventDefault();
 			e.stopPropagation();
@@ -777,7 +800,7 @@ export class AppearancePanel {
 			btn.className = "unreader-appearance-reset";
 			btn.title = title;
 			btn.setAttr("aria-label", title);
-			btn.appendChild(createInlineIcon(icon));
+			btn.appendChild(createInlineIcon(icon, 14, ownerDocumentOf(this.containerEl)));
 			btn.addEventListener("click", e => {
 				e.preventDefault();
 				e.stopPropagation();
@@ -873,7 +896,7 @@ export class AppearancePanel {
 		const clearBtn = createEl("button");
 		clearBtn.className = "unreader-appearance-reset";
 		clearBtn.title = t("apRemoveBackgroundImage");
-		clearBtn.appendChild(createInlineIcon("trash"));
+		clearBtn.appendChild(createInlineIcon("trash", 14, ownerDocumentOf(this.containerEl)));
 		clearBtn.addEventListener("click", e => {
 			e.stopPropagation();
 			if (!((this.current as unknown as Record<string, unknown>)[field] as string | null)) return;

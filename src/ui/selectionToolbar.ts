@@ -1,5 +1,6 @@
+import { bindSelectionAction, createSelectionIcon } from "./selectionAction";
 import { openFloatingPanel, closeFloatingPanel } from "./floatingPanel";
-import { placeGrowingPopover, watchGrowingPopover } from "./growingPopover";
+import { placeGrowingPopover, setMeasuredStyle, watchGrowingPopover } from "./growingPopover";
 import type { MobileSelectionInteractionController } from "./mobileSelectionInteraction";
 import { AI_ICON_NAME } from "./aiIcon";
 import { Platform, setIcon } from "obsidian";
@@ -115,6 +116,76 @@ export function phoneSheetBounds(host: HTMLElement | null, fallback: Bounds): Bo
 	const width = rect.width || fallback.width;
 	const height = Math.max(0, bottom - rect.top);
 	return { left: fallback.left ?? 0, top: fallback.top ?? 0, width, height };
+}
+
+// 手机批注按实际换行增长，最多六行。键盘动画只更新上限，不反复清零输入高度。
+const commentSizes = new WeakMap<HTMLTextAreaElement, { text: string; width: number; height: number }>();
+
+export function bindCommentGrowth(input: HTMLTextAreaElement, refresh: () => void): void {
+	let pending = false;
+	input.addEventListener("input", () => {
+		if (pending || !input.closest(".is-comment-open.is-phone-sheet")) return;
+		pending = true;
+		(input.ownerDocument.defaultView ?? window).requestAnimationFrame(() => {
+			pending = false;
+			if (input.isConnected && input.closest(".is-comment-open.is-phone-sheet")) refresh();
+		});
+	});
+}
+
+export function fitCommentPanel(panel: HTMLElement, input: HTMLTextAreaElement, available: number): void {
+	if (!panel.hasClass("is-phone-sheet")) {
+		input.style.removeProperty("height");
+		const height = Math.max(44, Math.min(200, Math.floor(available - 60)));
+		input.style.minHeight = Math.min(96, height) + "px";
+		input.style.maxHeight = height + "px";
+		return;
+	}
+	input.style.removeProperty("min-height");
+	const width = input.clientWidth;
+	const text = input.value;
+	let size = commentSizes.get(input);
+	const scrollTop = input.scrollTop;
+	if (!size || text !== size.text || width !== size.width) {
+		// 临时归零才能量到删字后的自然高度，测量后立即恢复。
+		setMeasuredStyle(input, "height", "0px");
+		size = { text, width, height: Math.min(148, Math.max(36, input.scrollHeight)) };
+		commentSizes.set(input, size);
+	}
+	const bottom = parseFloat((panel.ownerDocument.defaultView ?? window).getComputedStyle(panel).paddingBottom) || 0;
+	const space = Math.max(0, available - bottom);
+	const chrome = 48 + 6 + 12; // 按钮行、输入区上方间隔、键盘上方留白。
+	const limit = Math.min(space, Math.max(chrome + 36, Math.floor(space / 2)));
+	const maxHeight = Math.max(0, Math.min(148, limit - chrome)) + "px";
+	const height = size.height + "px";
+	if (input.style.maxHeight !== maxHeight) input.style.maxHeight = maxHeight;
+	if (input.style.height !== height) input.style.height = height;
+	if (scrollTop && input.scrollTop !== scrollTop) input.scrollTop = scrollTop;
+}
+
+// 两个批注入口共用一条左栏。旧入口迟到的 hide 不能清除新入口的让位。
+const dockedSheets = new WeakMap<HTMLElement, HTMLElement>();
+
+export function syncPhoneSheetRail(railHost: HTMLElement | null, sheet: HTMLElement, top: number | null): void {
+	const rail = railHost?.closest<HTMLElement>(".unreader-actions");
+	if (!rail) return;
+	if (top == null) {
+		if (dockedSheets.get(rail) !== sheet) return;
+		dockedSheets.delete(rail);
+		rail.classList.remove("is-sheet-docked");
+		rail.style.removeProperty("--ur-sheet-inset");
+		return;
+	}
+	// 批注 top 相对正文，固定定位的工具栏相对 leaf，PDF 则相对自己的 rails。
+	// 直接用排版后的顶边，避开弹出动画的缩放以及键盘、按钮栏重复计高。
+	const host = rail.closest(".unreader-pdf-rails, .workspace-leaf") ?? rail.parentElement;
+	const parent = sheet.parentElement;
+	if (!host || !parent) return;
+	const inset = host.getBoundingClientRect().bottom - parent.getBoundingClientRect().top - top;
+	const value = Math.max(0, Math.ceil(inset)) + "px";
+	dockedSheets.set(rail, sheet);
+	if (rail.style.getPropertyValue("--ur-sheet-inset") !== value) rail.style.setProperty("--ur-sheet-inset", value);
+	rail.classList.add("is-sheet-docked");
 }
 
 function rangeViewportRect(range: Range): DOMRect | null {
@@ -307,8 +378,7 @@ export class SelbarAiMenu {
 		//   点按照常切换开合。悬浮在名单已开时只续期（取消延迟收起），不抢所有权。
 		//   工具条本身不因这次点按收起（容器在 pointerdown 上 stopPropagation，
 		//   readerView 的空白点按路径也放行）。
-		btn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(btn, () => {
 			this.beforeAction?.();
 			if (this.aiMenuOpen && this.aiMenuOpenedByHover) return;
 			if (this.aiMenuOpen) this.close();
@@ -405,8 +475,6 @@ export class SelectionToolbar {
 	/** 批注标题（「批注」/「批注 N」）。 */
 	private commentTitle!: HTMLElement;
 	private pickedColor = "yellow";
-	private highlightBtn: HTMLElement | null = null;
-	private highlightChip: HTMLElement | null = null;
 	private lastAnchorRect: DOMRect | null = null;
 	/** 本次选区的**视口坐标**矩形（md 侧注入；阅读器/无选区时为 null）。
 	 *
@@ -480,6 +548,7 @@ export class SelectionToolbar {
 
 	/** 将已有操作工具条临时接入侧边功能轨；工具 DOM 只创建一次，拖动选区时不拆建。 */
 	setRailHost(host: HTMLElement | null): void {
+		if (host !== this.railHost) syncPhoneSheetRail(this.railHost, this.containerEl, null);
 		this.railHost = host;
 		this.syncRailMount();
 	}
@@ -814,29 +883,15 @@ export class SelectionToolbar {
 
 		const copyBtn = this.scrollEl.createDiv({ cls: "unreader-selbar-btn", attr: { "aria-label": "复制选中文字" } });
 		setIcon(copyBtn, "copy");
-		copyBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(copyBtn, () => {
 			this.restoreSnapshotSelection();
 			if (this.snapshot) this.actions.onCopy(this.snapshot.text);
 			this.hide();
 		});
 
-		this.highlightBtn = this.scrollEl.createEl("button", {
-			cls: "unreader-selbar-btn unreader-selbar-highlight",
-			attr: {
-				type: "button",
-				"aria-label": "高亮选中文字",
-				title: "高亮",
-			},
-		});
-		setIcon(this.highlightBtn, "highlighter");
-		this.highlightChip = this.highlightBtn.createSpan({
-			cls: "unreader-selbar-highlight-chip",
-			attr: { "aria-hidden": "true" },
-		});
-		this.highlightChip.style.backgroundColor = highlightColorOf(this.pickedColor).replace(/[\d.]+\)$/, "1)");
-		this.highlightBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		const highlightBtn = createSelectionIcon(this.scrollEl, "unreader-selbar-highlight", "高亮选中文字", "高亮");
+		setIcon(highlightBtn, "highlighter");
+		bindSelectionAction(highlightBtn, () => {
 			this.restoreSnapshotSelection();
 			if (this.snapshot) this.actions.onHighlight(this.pickedColor);
 			this.hide();
@@ -848,8 +903,7 @@ export class SelectionToolbar {
 		this.translateDivider = this.scrollEl.createDiv({ cls: "unreader-selbar-divider" });
 		const translateBtn = this.scrollEl.createDiv({ cls: "unreader-selbar-btn", attr: { "aria-label": "翻译选中文字" } });
 		setIcon(translateBtn, "languages");
-		translateBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(translateBtn, () => {
 			this.restoreSnapshotSelection();
 			if (this.snapshot) this.actions.onTranslate(this.snapshot.text);
 		});
@@ -867,13 +921,9 @@ export class SelectionToolbar {
 				attr: { "aria-label": `高亮（${color.label}）` },
 			});
 			dot.style.backgroundColor = highlightColorOf(color.name).replace(/[\d.]+\)$/, "1)");
-			dot.addEventListener("click", e => {
-				e.stopPropagation();
+			bindSelectionAction(dot, () => {
 				this.restoreSnapshotSelection();
 				this.pickedColor = color.name;
-				if (this.highlightChip) {
-					this.highlightChip.style.backgroundColor = highlightColorOf(color.name).replace(/[\d.]+\)$/, "1)");
-				}
 				if (this.snapshot) this.actions.onHighlight(color.name);
 				this.hide();
 			});
@@ -881,17 +931,9 @@ export class SelectionToolbar {
 
 		this.commentDivider = this.scrollEl.createDiv({ cls: "unreader-selbar-divider" });
 
-		const commentBtn = this.scrollEl.createEl("button", {
-			cls: "unreader-selbar-btn unreader-selbar-comment-entry",
-			attr: {
-				type: "button",
-				"aria-label": "批注",
-				title: "批注",
-			},
-		});
+		const commentBtn = createSelectionIcon(this.scrollEl, "unreader-selbar-comment-entry", "批注");
 		setIcon(commentBtn, "message-square-plus");
-		commentBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(commentBtn, () => {
 			this.openCommentEditor();
 		});
 		this.commentBtn = commentBtn;
@@ -917,8 +959,7 @@ export class SelectionToolbar {
 
 		const closeBtn = pinned.createDiv({ cls: "unreader-selbar-btn", attr: { "aria-label": "关闭" } });
 		setIcon(closeBtn, "x");
-		closeBtn.addEventListener("click", e => {
-			e.stopPropagation();
+		bindSelectionAction(closeBtn, () => {
 			this.mobileInteraction?.end(true);
 			if (dismissClearsSelectionEnabled()) {
 				try { this.snapshot?.doc.getSelection()?.removeAllRanges(); } catch { /* 已卸载的书页 */ }
@@ -973,6 +1014,7 @@ export class SelectionToolbar {
 			},
 		});
 		this.commentInput = ta;
+		bindCommentGrowth(ta, () => this.replaceWithFreshBounds());
 		ta.addEventListener("keydown", e => {
 			e.stopPropagation();
 			if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) this.submitComment();
@@ -1008,13 +1050,24 @@ export class SelectionToolbar {
 		// `100vh - --keyboard-height`，之后每次几何变化都必须重排，
 		// 否则编辑区会停在键盘下面、被 .unreader-body 的 overflow:hidden 裁掉。
 		this.replaceWithFreshBounds();
-		window.requestAnimationFrame(() => {
+		const input = this.commentInput;
+		const win = input.ownerDocument.defaultView ?? window;
+		const focusIfOpen = () => {
+			if (this.commentOpen && this.commentInput === input && input.isConnected && input.ownerDocument.activeElement !== input) {
+				input.focus({ preventScroll: true });
+			}
+		};
+		// 在当前点按内聚焦，让系统键盘跟这一次手势一起启动。
+		focusIfOpen();
+		win.requestAnimationFrame(() => {
+			if (!this.commentOpen || this.commentInput !== input || !input.isConnected) return;
 			this.replaceWithFreshBounds();
-			this.commentInput.focus();
+			focusIfOpen();
 		});
+		// 原生选区结束后焦点可能被书页接走，仅在这个编辑框仍打开时补一次。
+		win.setTimeout(focusIfOpen, 30);
 		this.watchGeometry();
 		this.bindViewportEvents();
-		window.setTimeout(() => this.commentInput.focus(), 30);
 	}
 
 	private syncCommentPresentation(): void {
@@ -1023,28 +1076,16 @@ export class SelectionToolbar {
 		this.containerEl.toggleClass("is-phone-sheet", phone);
 		this.containerEl.toggleClass("is-keyboard-open", phone && keyboardOpen(doc));
 		if (this.commentInput) {
-			this.commentInput.rows = phone ? 1 : 4;
-			this.commentInput.placeholder = "写下你的批注…";
+			const rows = phone ? 1 : 4;
+			if (this.commentInput.rows !== rows) this.commentInput.rows = rows;
+			if (!this.commentInput.placeholder) this.commentInput.placeholder = "写下你的批注…";
 		}
 	}
 
-	/**
-	 * 与 UNagent 的批注面板同口径：标题行固定，textarea 吃掉剩余高度。
-	 * 手机键盘把可用区压得很矮时只压缩输入区，标题行的保存/关闭永远不沉到键盘下。
-	 * 口径与 HighlightPopover.fitCommentHeight 同步。
-	 */
-	private fitCommentHeight(available: number): void {
-		const phone = this.containerEl.hasClass("is-phone-sheet");
-		const headH = this.commentWrap.querySelector<HTMLElement>(".unreader-comment-head")?.offsetHeight
-			?? (phone ? 44 : 32);
-		const chrome = headH + (phone ? 14 : 20);
-		const next = Math.max(44, Math.min(phone ? 240 : 200, Math.floor(available - chrome)));
-		this.commentInput.style.minHeight = `${phone ? 0 : Math.min(next, 96)}px`;
-		this.commentInput.style.maxHeight = `${next}px`;
-	}
-
-	/** 清掉 `fitCommentHeight` 写下的内联尺寸（收起 / 重投编辑态时回到 CSS 口径）。 */
+	/** 清掉 `fitCommentPanel` 写下的内联尺寸（收起 / 重投编辑态时回到 CSS 口径）。 */
 	private resetCommentMetrics(): void {
+		syncPhoneSheetRail(this.railHost, this.containerEl, null);
+		this.commentInput?.style.removeProperty("height");
 		this.commentInput?.style.removeProperty("min-height");
 		this.commentInput?.style.removeProperty("max-height");
 	}
@@ -1071,9 +1112,6 @@ export class SelectionToolbar {
 		const firstPlacement = !this.containerEl.hasClass("is-visible");
 		if (firstPlacement || measureAllBreaks()) this.containerEl.addClass("is-measuring");
 		this.containerEl.addClass("is-visible");
-		void this.containerEl.offsetHeight;
-		let tw = this.containerEl.offsetWidth || 240;
-		let th = this.containerEl.offsetHeight || 44;
 		const doc = this.containerEl.ownerDocument;
 		const phone = isPhoneSheet(doc);
 		const host = this.containerEl.parentElement;
@@ -1081,15 +1119,15 @@ export class SelectionToolbar {
 			? phoneSheetBounds(host, bounds)
 			: bounds;
 		if (this.commentOpen) {
-			this.fitCommentHeight(layoutBounds.height);
-			th = this.containerEl.offsetHeight || th;
-			tw = this.containerEl.offsetWidth || tw;
+			this.syncCommentPresentation();
+			fitCommentPanel(this.containerEl, this.commentInput, layoutBounds.height);
 		}
+		const tw = this.containerEl.offsetWidth || 240;
+		let th = this.containerEl.offsetHeight || 44;
 		this.containerEl.removeClass("is-measuring");
 		const anchor = localAnchor(anchorRect, host);
 		let placed;
 		if (this.commentOpen) {
-			this.syncCommentPresentation();
 			if (phone) {
 				// 手机批注：全宽贴底 sheet。宽度跟可用区走，位置贴住键盘上沿；
 				// 底部安全区由 CSS 的 padding + ::after 底面承担。
@@ -1156,6 +1194,7 @@ export class SelectionToolbar {
 		if (this.fixed) top = this.liftOffSelection(left, top, tw, th);
 		this.containerEl.style.left = `${left}px`;
 		this.containerEl.style.top = `${top}px`;
+		if (this.commentOpen) syncPhoneSheetRail(this.railHost, this.containerEl, phone ? top : null);
 		this.containerEl.style.transformOrigin = origin;
 		this.containerEl.addClass("is-visible");
 		// 几何模型给出的落点只是「预算」，落位后再实测一次遮挡（见 avoidOcclusion）。

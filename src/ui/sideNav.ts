@@ -1,8 +1,10 @@
 import { openFloatingPanel, closeFloatingPanel } from "./floatingPanel";
 import { placeGrowingPopover, watchGrowingPopover, resetPopoverPlacement } from "./growingPopover";
+import { floatingBottomInset, isKeyboardOpen, subscribeKeyboardGeometry } from "./keyboardInset";
 import { setIcon, Platform } from "obsidian";
 
 import type { NavEntryModel } from "../core/engineAdapter";
+import { ownerDocumentOf } from "../core/domRealm";
 
 /**
  * 左右双轨导航：
@@ -17,6 +19,7 @@ export class SideNav {
 	readonly navEl: HTMLElement;
 	readonly actionsEl: HTMLElement;
 	readonly backEl: HTMLElement;
+	private backEnabled?: boolean;
 
 	private nodesEl!: HTMLElement;
 	private stopGrowth: (() => void) | null = null;
@@ -34,7 +37,12 @@ export class SideNav {
 	private lastPointerType: string | null = null;
 	/** 触屏正在划动短横轨（pointerdown→pointerup 之间） */
 	private touchScrub = false;
+	private chapterNodes: HTMLElement[] = [];
+	private panelRows: HTMLElement[] = [];
+	private previewRow: HTMLElement | null = null;
 	private panelEl: HTMLElement | null = null;
+	private panelListenerDoc: Document | null = null;
+	private actionsListenerDoc: Document | null = null;
 	private actionsPanel!: HTMLElement;
 	private pinTrigger!: HTMLElement;
 
@@ -356,29 +364,62 @@ export class SideNav {
 	setActionsExpanded(expanded: boolean): void {
 		if (this.actionsEl.hasClass("is-pinned")) return;
 		this.actionsEl.toggleClass("is-expanded", expanded);
-		const doc = this.actionsEl.ownerDocument ?? document;
-		if (expanded) doc.addEventListener("pointerdown", this.onActionsDocPointerDown, true);
-		else doc.removeEventListener("pointerdown", this.onActionsDocPointerDown, true);
+		const doc = ownerDocumentOf(this.actionsEl);
+		if (expanded) {
+			this.actionsListenerDoc = doc;
+			doc.addEventListener("pointerdown", this.onActionsDocPointerDown, true);
+		} else {
+			(this.actionsListenerDoc ?? doc).removeEventListener("pointerdown", this.onActionsDocPointerDown, true);
+			this.actionsListenerDoc = null;
+		}
 	}
 
 	private onActionsDocPointerDown = (ev: PointerEvent): void => {
 		if (this.actionsEl.hasClass("is-panel-open")) return;
 		const target = ev.target;
-		if (target instanceof Node && this.actionsEl.contains(target)) return;
+		if (target && typeof target === "object" && "nodeType" in target && this.actionsEl.contains(target as Node)) return;
 		// 点在标注抽屉里（阅读器 / md 宿主内的兄弟浮层）：别抢它的开合，轨道先收起即可。
 		this.setActionsExpanded(false);
 	};
 
 	/** 宿主卸载时调用：摘掉触屏展开态挂在 document 上的监听（DOM 随 host 移除，
 	 *  document 监听不会自动跟着没）。 */
+	private stopRailGeometry?: () => void;
+
+	/** 键盘打开时把侧边工具栏切到「贴底」态（CSS 的 `.is-kb-open`）。
+	 *  判据收在这一处，readerView 与 mdOverlay 两处装配都调它 —— 不再各写一遍。
+	 *  用官方 `--keyboard-height` 而不是 `--ur-kb-inset`：正常收缩档宿主已随键盘变矮，
+	 *  让位量为 0，但键盘确实在场，工具栏仍该贴住键盘上方那排按钮。 */
+	syncKeyboardDock(host: HTMLElement): void {
+		this.actionsEl.toggleClass("is-kb-open", isKeyboardOpen(host));
+	}
+
+	/** 固定定位以 leaf 为准。只扣掉实际遮住的部分，容器已缩短时不会再减一次键盘。 */
+	watchKeyboard(host: HTMLElement): void {
+		if (!Platform.isMobile) return;
+		this.stopRailGeometry?.();
+		const sync = (): void => {
+			this.syncKeyboardDock(host);
+			const inset = floatingBottomInset(host);
+			const style = this.actionsEl.style;
+			if (style.getPropertyValue("--ur-kb-inset") !== `${inset}px`) {
+				style.setProperty("--ur-kb-inset", `${inset}px`);
+			}
+		};
+		this.stopRailGeometry = subscribeKeyboardGeometry(host, sync);
+		sync();
+	}
+
 	destroy(): void {
+		this.stopRailGeometry?.();
 		if (this.panelEl) closeFloatingPanel(this.panelEl);
 		this.modalObserver?.disconnect();
 		this.modalObserver = null;
 		this.stopGrowth?.(); this.stopGrowth = null;
 		this.detachDocListener();
-		this.actionsEl.ownerDocument
-			?.removeEventListener("pointerdown", this.onActionsDocPointerDown, true);
+		(this.actionsListenerDoc ?? ownerDocumentOf(this.actionsEl))
+			.removeEventListener("pointerdown", this.onActionsDocPointerDown, true);
+		this.actionsListenerDoc = null;
 	}
 
 	setBackHandler(onBack: () => void): void {
@@ -391,6 +432,8 @@ export class SideNav {
 	/** 返回按钮常驻显示（2026-09-27 用户要求）：只切「可用态」——
 	 *  可按时 is-active 高亮，不可按时 is-disabled 置灰（CSS：--text-faint）。 */
 	setBackEnabled(enabled: boolean): void {
+		if (this.backEnabled === enabled) return;
+		this.backEnabled = enabled;
 		this.backEl.toggleClass("is-active", enabled);
 		this.backEl.toggleClass("is-disabled", !enabled);
 		const label = enabled ? "回到之前阅读" : "回到之前阅读（暂无可跳转位置）";
@@ -418,6 +461,9 @@ export class SideNav {
 		if (this.panelEl) closeFloatingPanel(this.panelEl);
 		this.panelEl?.remove();
 		this.panelEl = null;
+		this.panelRows = [];
+		this.previewRow = null;
+		this.chapterNodes = [];
 		this.open = false;
 		this.stopGrowth?.(); this.stopGrowth = null;
 		this.buttonPinned = false;
@@ -438,6 +484,7 @@ export class SideNav {
 			// 让「摸到哪一条 = 面板里看到哪一章标题」（点击仍为跳转）
 			node.addEventListener("mouseenter", () => this.preview(i));
 			node.addEventListener("mouseleave", () => this.clearPreview());
+			this.chapterNodes.push(node);
 			this.clusterEl.appendChild(node);
 		});
 		this.navEl.toggleClass("is-empty", !this.entries.length);
@@ -470,15 +517,15 @@ export class SideNav {
 
 	/** 更新每章的批注综合数量（高亮+书签），显示在面板行右侧。 */
 	setCounts(counts: Map<number, number>): void {
+		const previous = this.counts;
 		this.counts = new Map(counts);
-		if (!this.panelEl) return;
-		this.panelEl.querySelectorAll<HTMLElement>(".unreader-nav-row").forEach(row => {
-			const idx = Number(row.dataset.navIndex);
-			const entry = this.entries[idx];
-			if (!entry) return;
+		this.panelRows.forEach((row, idx) => {
+			const id = this.entries[idx]?.id;
+			if (id == null) return;
+			const n = this.counts.get(id) ?? 0;
+			if (n === (previous.get(id) ?? 0)) return;
 			const badge = row.querySelector<HTMLElement>(".unreader-nav-count");
 			if (!badge) return;
-			const n = entry.id != null ? (this.counts.get(entry.id) ?? 0) : 0;
 			if (n > 0) {
 				badge.setText(String(n));
 				badge.show();
@@ -490,6 +537,10 @@ export class SideNav {
 
 	private setActiveIndex(index: number, scrollCluster: boolean): void {
 		const changed = index !== this.activeIndex;
+		if (changed) {
+			this.panelRows[this.activeIndex]?.removeClass("is-active");
+			this.panelRows[index]?.addClass("is-active");
+		}
 		this.activeIndex = index;
 		if (changed) {
 			// 只搬「旧节点摘类 → 新节点挂类」，不再遍历全量节点：relocate 每帧走这里，
@@ -504,10 +555,8 @@ export class SideNav {
 			const node = this.activeNodeEl ?? this.nodeAt(index);
 			if (node) this.centerChild(this.clusterEl, node);
 		}
-		if (this.open && this.panelEl && index >= 0) {
-			const row = this.panelEl.querySelector<HTMLElement>(
-				`.unreader-nav-row[data-nav-index="${index}"]`,
-			);
+		if (changed && this.open && this.panelEl && index >= 0) {
+			const row = this.panelRows[index];
 			if (row) this.centerChild(this.panelEl, row);
 		}
 	}
@@ -545,9 +594,7 @@ export class SideNav {
 	}
 
 	private nodeAt(index: number): HTMLElement | null {
-		return this.clusterEl.querySelector<HTMLElement>(
-			`.unreader-nav-node[data-nav-index="${index}"]`,
-		);
+		return this.chapterNodes[index] ?? null;
 	}
 
 	private jump(index: number): void {
@@ -587,12 +634,11 @@ export class SideNav {
 	 *  完成「摸到哪一条 = 看到哪一章标题」的联动（面板未开则什么也不做）。 */
 	private preview(index: number): void {
 		if (!this.open || !this.panelEl) return;
-		this.panelEl.querySelectorAll<HTMLElement>(".unreader-nav-row").forEach(row => {
-			row.toggleClass("is-preview", Number(row.dataset.navIndex) === index);
-		});
-		const row = this.panelEl.querySelector<HTMLElement>(
-			`.unreader-nav-row[data-nav-index="${index}"]`,
-		);
+		const row = this.panelRows[index];
+		if (this.previewRow === row) return;
+		this.stripPreview();
+		this.previewRow = row ?? null;
+		row?.addClass("is-preview");
 		if (row) this.centerChild(this.panelEl, row);
 	}
 
@@ -608,17 +654,14 @@ export class SideNav {
 		try {
 			if (this.panelEl.matches(":hover")) return;
 		} catch { /* ignore */ }
-		const row = this.panelEl.querySelector<HTMLElement>(
-			`.unreader-nav-row[data-nav-index="${this.activeIndex}"]`,
-		);
+		const row = this.panelRows[this.activeIndex];
 		if (row) this.centerChild(this.panelEl, row);
 	}
 
 	/** 清掉面板里所有悬停预览高亮（面板收起 / 重建时调用，避免残留）。 */
 	private stripPreview(): void {
-		this.panelEl
-			?.querySelectorAll<HTMLElement>(".unreader-nav-row.is-preview")
-			.forEach(row => row.removeClass("is-preview"));
+		this.previewRow?.removeClass("is-preview");
+		this.previewRow = null;
 	}
 
 	private openPanel(): void {
@@ -672,14 +715,10 @@ export class SideNav {
 		this.stopGrowth?.();
 		this.stopGrowth = watchGrowingPopover(panel, this.tocTrigger ?? this.nodesEl, () => this.positionActionPanel());
 		this.syncPanelOpenState();
-		panel.querySelectorAll(".unreader-nav-row").forEach(row =>
-			row.toggleClass("is-active", Number((row as HTMLElement).dataset.navIndex) === this.activeIndex),
-		);
-		if (this.activeIndex >= 0) {
-			const row = panel.querySelector<HTMLElement>(`.unreader-nav-row[data-nav-index="${this.activeIndex}"]`);
-			if (row) this.centerChild(panel, row);
-		}
-		document.addEventListener("pointerdown", this.onDocPointerDown, true);
+		const row = this.panelRows[this.activeIndex];
+		if (row) this.centerChild(panel, row);
+		this.panelListenerDoc = ownerDocumentOf(panel);
+		this.panelListenerDoc.addEventListener("pointerdown", this.onDocPointerDown, true);
 	}
 
 	/** 按钮框内挂有展开的面板时，功能轨保持完全展开（is-panel-open）：
@@ -840,6 +879,8 @@ export class SideNav {
 				this.detachDocListener();
 				this.syncPanelOpenState();
 			});
+			if (i === this.activeIndex) row.addClass("is-active");
+			this.panelRows.push(row);
 			panel.appendChild(row);
 		});
 		this.panelEl = panel;
@@ -867,7 +908,8 @@ export class SideNav {
 	};
 
 	private detachDocListener(): void {
-		document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.panelListenerDoc?.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.panelListenerDoc = null;
 	}
 
 	/**

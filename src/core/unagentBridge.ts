@@ -26,7 +26,18 @@ export function unagentGuidance(reason: UnagentUnavailableReason): string {
 interface UnagentPluginShape {
 	getAI?: (...args: unknown[]) => unknown
 	runReaderAiTask?: (request: { text: string; quickComposer: boolean; newConversation: false; signal?: AbortSignal }) => Promise<void>
+	runPluginAiTask?: (request: {
+		task: string
+		args?: Record<string, unknown>
+		quickComposer?: boolean
+		newConversation?: boolean
+		signal?: AbortSignal
+	}) => Promise<void>
 }
+
+/** 选区 AI 按钮的类别：翻译是内置任务（提示词收在 UNbot 插件系统），
+ *  其余是用户在 UNreader 里自写的工具（提示词随块载荷传过去）。 */
+export type SelectionAiTask = { kind: "translate" } | { kind: "tool"; name?: string }
 
 let selectionHandoffInFlight = false;
 
@@ -37,14 +48,15 @@ function getUnagentPlugin(host: unknown): UnagentPluginShape | undefined {
 
 /** 只检查「选区交给聊天」所需的新接口；不影响全文工具使用的 getAI()。 */
 export function hasUnagentSelectionHandoff(host: unknown): boolean {
-	return typeof getUnagentPlugin(host)?.runReaderAiTask === "function";
+	const plugin = getUnagentPlugin(host);
+	return typeof plugin?.runReaderAiTask === "function" || typeof plugin?.runPluginAiTask === "function";
 }
 
 /** 选区入口和面板共用的说明，明确区分旧 getAI 与新交接接口。 */
 export function unagentSelectionHandoffGuidance(host: unknown): string {
 	const plugin = getUnagentPlugin(host);
 	if (!plugin) return unagentGuidance("not-installed");
-	if (typeof plugin.runReaderAiTask === "function") return "";
+	if (typeof plugin.runReaderAiTask === "function" || typeof plugin.runPluginAiTask === "function") return "";
 	if (typeof plugin.getAI !== "function") return unagentGuidance("no-method");
 	if (detectUnagent(host).available) {
 		return "全文工具仍可用。请更新 UNbot 后再处理选中文字。";
@@ -98,24 +110,54 @@ export function translateViaUnagent(
 	return api.complete(request);
 }
 
-/** 只选择回答位置，旧设置也不能让 UNbot 新开对话。 */
-export async function openUnagentSelectionChat(host: unknown, instruction: string, text: string, options?: { quickComposer?: boolean; signal?: AbortSignal }): Promise<boolean> {
+function isTranslateInstruction(instruction: string): boolean {
+	return /^翻译成.*只输出译文/.test(instruction.trim());
+}
+
+/** 只选择回答位置，旧设置也不能让 UNbot 新开对话。
+ *  新版 UNbot 提供 `runPluginAiTask` 时只发一枚插件渲染块（提示词收在 UNbot 插件系统，
+ *  气泡不再铺开长提示词）；旧版 UNbot 退回 `runReaderAiTask` 的长提示词正文。 */
+export async function openUnagentSelectionChat(host: unknown, instruction: string, text: string, options?: { quickComposer?: boolean; signal?: AbortSignal; task?: SelectionAiTask }): Promise<boolean> {
 	const plugin = getUnagentPlugin(host);
 	if (!plugin) throw new Error(unagentGuidance("not-installed"));
-	if (typeof plugin.runReaderAiTask !== "function") throw new Error(unagentSelectionHandoffGuidance(host));
+	const pluginAiTask = plugin.runPluginAiTask;
+	const readerAiTask = plugin.runReaderAiTask;
+	if (typeof pluginAiTask !== "function" && typeof readerAiTask !== "function") throw new Error(unagentSelectionHandoffGuidance(host));
 	if (options?.signal?.aborted) throw selectionHandoffAbortError();
 	// 所有选区入口共用此锁：工具条连点、或多个入口同时触发，都只提交一次。
 	// API 完成、失败或取消后释放，用户仍可再次运行。
 	if (selectionHandoffInFlight) return false;
 	selectionHandoffInFlight = true;
 	try {
-		await plugin.runReaderAiTask({
-			text: `${instruction}\n\n【UNreader 原文】\n${text}`,
-			quickComposer: options?.quickComposer !== false,
-			newConversation: false,
-			signal: options?.signal,
-		});
-		return true;
+		if (typeof pluginAiTask === "function") {
+			const task: SelectionAiTask = options?.task ??
+				(isTranslateInstruction(instruction) ? { kind: "translate" } : { kind: "tool" });
+			await pluginAiTask.call(plugin, {
+				task: task.kind === "translate" ? "unreader.translate-selection" : "unreader.selection-tool",
+				args: task.kind === "translate"
+					? { text, lang: getLang() }
+					: {
+						instruction,
+						text,
+						lang: getLang(),
+						...(task.kind === "tool" && task.name ? { name: task.name } : {}),
+					},
+				quickComposer: options?.quickComposer !== false,
+				newConversation: false,
+				signal: options?.signal,
+			});
+			return true;
+		}
+		if (typeof readerAiTask === "function") {
+			await readerAiTask.call(plugin, {
+				text: `${instruction}\n\n【UNreader 原文】\n${text}`,
+				quickComposer: options?.quickComposer !== false,
+				newConversation: false,
+				signal: options?.signal,
+			});
+			return true;
+		}
+		throw new Error(unagentSelectionHandoffGuidance(host));
 	} finally {
 		selectionHandoffInFlight = false;
 	}

@@ -42,7 +42,7 @@
  *
  * 官方内部结构变了就静默降级（全程 try + 可选链），绝不参与别人的渲染。
  */
-import type { App } from "obsidian";
+import type { App, EventRef } from "obsidian";
 
 interface InfinityScrollLike {
 	invalidateAll?: () => void;
@@ -58,11 +58,14 @@ function isMobileApp(Platform: { isMobile?: boolean; isIosApp?: boolean; isAndro
 }
 
 const DRAWER_SELECTOR = ".workspace-drawer.mod-left";
-const COLLAPSED_CLASS = "is-collapsed";
 
 export class ExplorerHeal {
 	private drawerMo: MutationObserver | null = null;
+	private observedDrawer: HTMLElement | null = null;
+	private layoutRef: EventRef | null = null;
 	private bootTimer: number | null = null;
+	private healRaf: number | null = null;
+	private healTimer: number | null = null;
 	private expanded = false;
 	private started = false;
 
@@ -76,6 +79,9 @@ export class ExplorerHeal {
 		if (this.started) return;
 		if (!isMobileApp(this.platform)) return;
 		this.started = true;
+		try {
+			this.layoutRef = this.app.workspace.on("layout-change", () => this.attachDrawer());
+		} catch { /* 旧版无此事件时仍有 layout-ready 与有界兜底 */ }
 		if (!this.attachDrawer()) {
 			// 抽屉此刻还没挂载（workspace 正在恢复）。**不要**用 document.body 的
 			// 子树观察器等它出现：那会让本插件进入 Obsidian 的布局热路径，移动端
@@ -97,42 +103,105 @@ export class ExplorerHeal {
 	}
 
 	private attachDrawer(): boolean {
-		const drawer = document.querySelector<HTMLElement>(DRAWER_SELECTOR);
+		const drawer = this.findDrawer();
 		if (!drawer) return false;
+		if (drawer === this.observedDrawer && this.drawerMo) return true;
+		try { this.drawerMo?.disconnect(); } catch { /* ignore */ }
+		this.observedDrawer = drawer;
 		try {
-			this.drawerMo = new MutationObserver(() => this.onDrawerClass());
-			this.drawerMo.observe(drawer, { attributes: true, attributeFilter: ["class"] });
+			this.drawerMo = new MutationObserver(() => this.onDrawerChange());
+			// 1.16 原生侧栏里抽屉会被搬进独立窗口；仍盯同一个元素即可跟随迁移。
+			// 官方展开/收起实际切换 display（show()/hide()），不是 class。
+			this.drawerMo.observe(drawer, { attributes: true, attributeFilter: ["class", "style", "data-display"] });
 		} catch {
 			this.drawerMo = null;
 			return false;
 		}
-		this.expanded = !drawer.classList.contains(COLLAPSED_CLASS);
+		this.expanded = this.drawerIsOpen(drawer);
+		this.stopBootWatch();
+		if (this.expanded) this.scheduleHeal();
 		return true;
+	}
+
+	/** 从官方 File Explorer leaf 反查所在抽屉，避免 1.16 把它搬入子窗口后主文档查不到。 */
+	private findDrawer(): HTMLElement | null {
+		try {
+			const leaves = this.app.workspace?.getLeavesOfType?.("file-explorer") ?? [];
+			for (const leaf of leaves as Array<{
+				containerEl?: HTMLElement
+				view?: { containerEl?: HTMLElement }
+			}>) {
+				const viewEl = leaf.view?.containerEl ?? leaf.containerEl ?? null;
+				const fromLeaf = viewEl?.closest?.<HTMLElement>(DRAWER_SELECTOR)
+					?? viewEl?.ownerDocument?.querySelector<HTMLElement>(DRAWER_SELECTOR)
+					?? null;
+				if (fromLeaf) return fromLeaf;
+			}
+		} catch { /* 结构变化时退回主文档查询 */ }
+		try {
+			return document.querySelector<HTMLElement>(DRAWER_SELECTOR);
+		} catch {
+			return null;
+		}
+	}
+
+	private drawerIsOpen(drawer: HTMLElement): boolean {
+		try {
+			if (drawer.style.display === "none") return false;
+			const win = drawer.ownerDocument?.defaultView ?? window;
+			if (win.getComputedStyle(drawer).display === "none") return false;
+			const rect = drawer.getBoundingClientRect();
+			return rect.width > 1 && rect.height > 1;
+		} catch {
+			return false;
+		}
 	}
 
 	private stopBootWatch(): void {
 		if (this.bootTimer !== null) { window.clearTimeout(this.bootTimer); this.bootTimer = null; }
 	}
 
-	/** 抽屉类变化：只在「收起 → 展开」这一跳动作。延迟两帧等展开自身的过渡与布局落定
+	private stopScheduledHeal(): void {
+		if (this.healRaf !== null) { window.cancelAnimationFrame(this.healRaf); this.healRaf = null; }
+		if (this.healTimer !== null) { window.clearTimeout(this.healTimer); this.healTimer = null; }
+	}
+
+	/** 抽屉显隐变化：只在「收起 → 展开」这一跳动作。延迟两帧等展开自身的过渡与布局落定
 	 *  —— 与 `nativeNavGuard` 的「延迟一拍再断言」同因：过渡窗口内测量拿到的几何是错的。 */
-	private onDrawerClass(): void {
-		const drawer = document.querySelector<HTMLElement>(DRAWER_SELECTOR);
+	private onDrawerChange(): void {
+		if (!this.started) return;
+		const drawer = this.observedDrawer;
 		if (!drawer) return;
-		const expanded = !drawer.classList.contains(COLLAPSED_CLASS);
+		const expanded = this.drawerIsOpen(drawer);
 		const was = this.expanded;
 		this.expanded = expanded;
 		if (!expanded || was) return;
+		this.scheduleHeal();
+	}
+
+	private scheduleHeal(): void {
+		if (!this.started) return;
 		// **要打两次**，且第二次必须等展开过渡结束 —— 这一点是踩过的坑：
-		// 抽屉展开是「摘 is-collapsed + 过渡动画」，动画期间容器**可见但宽度还在从 0 长开**
-		// （官方 CSS `.workspace-drawer.is-collapsed .workspace-drawer-inner { width: 0 }`）。
+		// 抽屉展开时容器已经可见但宽度/排布还在过渡落定。
 		// 而 InfinityScroll 用**相邻兄弟 rect 之差**算行高（`i.height = (c - l) / a`）——
 		// 在宽度收缩态测量，会让每个标题折行、行高被算成几十倍，视口外条目全部被 detach。
 		// 所以：① 两帧后先补一次（覆盖「展开即已到位」的常见情况）；
 		// ② 过渡结束后（~320ms，与官方抽屉过渡同量级）再补一次，覆盖动画窗口。
 		// 两次都是幂等的全量重测，代价是一次 re-measure。
-		window.requestAnimationFrame(() => window.requestAnimationFrame(() => this.heal()));
-		window.setTimeout(() => this.heal(), 320);
+		if (this.healRaf === null) {
+			this.healRaf = window.requestAnimationFrame(() => {
+				this.healRaf = window.requestAnimationFrame(() => {
+					this.healRaf = null;
+					this.heal();
+				});
+			});
+		}
+		if (this.healTimer === null) {
+			this.healTimer = window.setTimeout(() => {
+				this.healTimer = null;
+				this.heal();
+			}, 320);
+		}
 	}
 
 	/** 调官方文件列表的全量重测。结构不符 / 权限异常一律静默 —— 帮忙重测，不夺权。 */
@@ -148,7 +217,14 @@ export class ExplorerHeal {
 	/** 停止盯防（视图 onClose 时调用）。 */
 	stop(): void {
 		this.stopBootWatch();
+		this.stopScheduledHeal();
 		if (this.drawerMo) { try { this.drawerMo.disconnect(); } catch { /* ignore */ } this.drawerMo = null; }
+		if (this.layoutRef) {
+			try { (this.app.workspace as unknown as { offref?: (ref: EventRef) => void }).offref?.(this.layoutRef); } catch { /* ignore */ }
+			this.layoutRef = null;
+		}
+		this.observedDrawer = null;
+		this.expanded = false;
 		this.started = false;
 	}
 }

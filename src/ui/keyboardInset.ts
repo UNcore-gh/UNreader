@@ -62,6 +62,23 @@ const CONVERGE_LADDER = [60, 140, 260, 420, 650, 950, 1400, 2000];
 /** 会被键盘覆盖的原生浮层：顶边高者优先（取 min） */
 const NATIVE_BARS = [".mobile-toolbar", ".mobile-navbar"];
 
+/**
+ * Obsidian 1.16 原生界面把手机底栏交给系统绘制；网页里的 `.mobile-navbar` 变成
+ * `visibility:hidden`，真正占用的底边改由这个变量通知（`toolbar.bottom + toolbar.height`）。
+ * 没有拿到首帧实测值时，官方默认栏是 `bottom: 28px, height: 48px`，即 76px。
+ */
+const NATIVE_TOOLBAR_VAR = "--native-toolbar-clearance";
+const NATIVE_TOOLBAR_FALLBACK = 76;
+const NATIVE_METRIC_VARS = [
+	"--native-header-top",
+	"--native-header-bottom",
+	"--native-toolbar-clearance",
+	"--native-button-size",
+	"--native-header-actions-width",
+	"--native-header-inset",
+	"--view-top-inset",
+] as const;
+
 /** 原生层写入键盘高度的官方变量（官方默认值见 `:root { --keyboard-height: 0px }`） */
 const KEYBOARD_VAR = "--keyboard-height";
 
@@ -166,10 +183,94 @@ function keyboardHeightPx(doc: Document): number {
 	return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/**
+ * 软键盘是否弹起（供侧边工具栏切换贴底布局）。
+ *
+ * 只读官方变量 `--keyboard-height`：它是原生层在键盘弹起时写、收起时清零的
+ * **唯一布尔级信号**（见文件头第 3 条）。与 `--ur-kb-inset` 不同 —— 稳态下宿主
+ * 已随 `.app-container` 收缩，`--ur-kb-inset` 恒为 0，但键盘确实在场；所以
+ * 「要不要贴底」不能拿 `--ur-kb-inset > 0` 判断，否则正常收缩档仍然悬空。
+ */
+export function isKeyboardOpen(host: HTMLElement | null = null): boolean {
+	const doc = host?.ownerDocument ?? document;
+	if (keyboardHeightPx(doc) > 0) return true;
+	// Android `adjustResize`：原生层常常不写 --keyboard-height，只把布局视口缩小 ⇒
+	// 宿主底边与 usableBottom 的差就是键盘高。阈值 100px 排掉「无键盘、只有 ~52px
+	// 原生栏」那一档，避免把普通阅读态误判成键盘打开。
+	return host != null && floatingBottomInset(host) > 100;
+}
+
 /** 一条**当前真实可见**的原生栏：它的选择器与实测矩形。 */
 interface NativeBarRect {
 	selector: string;
-	rect: DOMRect;
+	rect: {
+		top: number
+		bottom: number
+		left: number
+		right: number
+		height: number
+	};
+}
+
+/**
+ * 原生界面的系统底栏占高（距屏幕底多少像素）。不是原生界面 / 非手机 / 已由全沉浸
+ * 收走导航栏时返回 0。
+ *
+ * 1.16 只给这个数值，不再给可测的 DOM 矩形；因此这里把它还原成一条虚拟底栏，交给
+ * 既有的 `nativeBarTop` / `usableBottom` / `bottomBarOverlap` 同一套判据消费。
+ */
+export function nativeToolbarClearance(doc: Document): number {
+	try {
+		const body = doc.body;
+		if (!body || !body.classList.contains("has-native-chrome")) return 0;
+		if (!body.classList.contains("is-phone") || body.classList.contains("is-tablet")) return 0;
+		// 全沉浸收走导航栏时不再为原生底栏留位；竖条模式（iPhone Duo）仍以官方变量为准。
+		if (body.classList.contains("is-hidden-nav")) return 0;
+		const raw = body.style.getPropertyValue(NATIVE_TOOLBAR_VAR).trim()
+			|| doc.defaultView?.getComputedStyle(body).getPropertyValue(NATIVE_TOOLBAR_VAR).trim()
+			|| "";
+		if (!raw) return NATIVE_TOOLBAR_FALLBACK;
+		const value = Number.parseFloat(raw);
+		return Number.isFinite(value) && value > 0 ? value : 0;
+	} catch {
+		return 0;
+	}
+}
+
+/** 原生头部/底栏几何指纹：Obsidian 通过 body 行内样式异步送达这些值。 */
+export function nativeChromeGeometrySignature(doc: Document): string {
+	try {
+		const body = doc.body;
+		if (!body || !body.classList.contains("has-native-chrome")) return "";
+		const computed = doc.defaultView?.getComputedStyle(body);
+		return NATIVE_METRIC_VARS.map(name => {
+			const value = body.style.getPropertyValue(name).trim()
+				|| computed?.getPropertyValue(name).trim()
+				|| "";
+			return `${name}:${value}`;
+		}).join("|");
+	} catch {
+		return "";
+	}
+}
+
+function nativeToolbarRect(doc: Document): NativeBarRect | null {
+	const clearance = nativeToolbarClearance(doc);
+	if (clearance <= 0) return null;
+	const win = doc.defaultView;
+	const height = win?.innerHeight || doc.documentElement?.clientHeight || 0;
+	const width = win?.innerWidth || doc.documentElement?.clientWidth || 0;
+	if (!(height > 0) || !(width > 0)) return null;
+	return {
+		selector: "native-toolbar",
+		rect: {
+			top: Math.max(0, height - clearance),
+			bottom: height,
+			left: 0,
+			right: width,
+			height: clearance,
+		},
+	};
 }
 
 /**
@@ -188,6 +289,8 @@ interface NativeBarRect {
 function visibleNativeBars(doc: Document): NativeBarRect[] {
 	const win = doc.defaultView ?? window;
 	const out: NativeBarRect[] = [];
+	const nativeToolbar = nativeToolbarRect(doc);
+	if (nativeToolbar) out.push(nativeToolbar);
 	for (const sel of NATIVE_BARS) {
 		const el = doc.querySelector<HTMLElement>(sel);
 		if (!el) continue;
@@ -725,6 +828,10 @@ export function clampHeightToUsable(hostEl: HTMLElement, height: number, contain
 export function subscribeKeyboardGeometry(hostEl: HTMLElement | null, cb: () => void): () => void {
 	const doc = hostEl?.ownerDocument ?? document;
 	const win = doc.defaultView ?? window;
+	const winConstructors = win as Window & {
+		ResizeObserver?: typeof ResizeObserver
+		MutationObserver?: typeof MutationObserver
+	};
 	let disposed = false;
 	let raf = 0;
 
@@ -760,8 +867,10 @@ export function subscribeKeyboardGeometry(hostEl: HTMLElement | null, cb: () => 
 			ro.observe(el);
 		}
 	};
-	if (typeof ResizeObserver !== "undefined") {
-		ro = new ResizeObserver(schedule);
+	const ResizeObserverCtor = winConstructors.ResizeObserver
+		?? (typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined);
+	if (ResizeObserverCtor) {
+		ro = new ResizeObserverCtor(schedule);
 		if (hostEl) ro.observe(hostEl);
 		// 原生栏「从 0 变 52」不会改变 host 的尺寸（它是浮层）→ 必须单独盯它们自己。
 		// ⚠️ 但 `.mobile-toolbar` 在**编辑器聚焦前根本不在 DOM 里**（官方 `show()` 才
@@ -776,10 +885,13 @@ export function subscribeKeyboardGeometry(hostEl: HTMLElement | null, cb: () => 
 	// 「输入框先出现在输入法下面」）。只认变量**真的变了**的那一次：
 	// 桌面端 `--zoom-factor` 与主题对 html/body 的其它 style 写入一律忽略。
 	let kbdSeen = keyboardHeightPx(doc);
+	let nativeChromeSeen = nativeChromeGeometrySignature(doc);
 	const onStyleMutate = (): void => {
-		const next = keyboardHeightPx(doc);
-		if (next === kbdSeen) return;
-		kbdSeen = next;
+		const nextKbd = keyboardHeightPx(doc);
+		const nextNativeChrome = nativeChromeGeometrySignature(doc);
+		if (nextKbd === kbdSeen && nextNativeChrome === nativeChromeSeen) return;
+		kbdSeen = nextKbd;
+		nativeChromeSeen = nextNativeChrome;
 		schedule();
 	};
 
@@ -803,6 +915,7 @@ export function subscribeKeyboardGeometry(hostEl: HTMLElement | null, cb: () => 
 			parts.push(`${selector}:${rect.top.toFixed(1)},${rect.height.toFixed(1)}`);
 		}
 		parts.push(`kbd:${keyboardHeightPx(doc)}`);
+		parts.push(`native-toolbar:${nativeToolbarClearance(doc)}`);
 		const v = win.visualViewport;
 		if (v) parts.push(`vv:${v.height.toFixed(1)},${v.offsetTop.toFixed(1)}`);
 		parts.push(`ih:${win.innerHeight},ch:${doc.documentElement?.clientHeight ?? 0}`);
@@ -819,9 +932,11 @@ export function subscribeKeyboardGeometry(hostEl: HTMLElement | null, cb: () => 
 
 	let mo: MutationObserver | null = null;
 	let mo2: MutationObserver | null = null;
-	if (typeof MutationObserver !== "undefined") {
+	const MutationObserverCtor = winConstructors.MutationObserver
+		?? (typeof MutationObserver !== "undefined" ? MutationObserver : undefined);
+	if (MutationObserverCtor) {
 		// ① 变量落点：`--keyboard-height` 被写进 html/body 的 style（键盘动画档的唯一信号）
-		mo = new MutationObserver(onStyleMutate);
+		mo = new MutationObserverCtor(onStyleMutate);
 		for (const el of [doc.documentElement, doc.body]) {
 			if (el) mo.observe(el, { attributes: true, attributeFilter: ["style"] });
 		}
@@ -833,7 +948,7 @@ export function subscribeKeyboardGeometry(hostEl: HTMLElement | null, cb: () => 
 		// 不能复用 `onStyleMutate`（那只认 `--keyboard-height` 变化 ⇒ 结构变化会被它整个吞掉，
 		// 观察器形同虚设 —— 这正是「栏迟到入场仍被盖住」的第二个来源）。
 		if (!barWatchBreak()) {
-			mo2 = new MutationObserver(onGeometryMaybeChanged);
+			mo2 = new MutationObserverCtor(onGeometryMaybeChanged);
 			const appc =
 				hostEl?.closest?.(".app-container") ??
 				doc.querySelector<HTMLElement>(".app-container") ??

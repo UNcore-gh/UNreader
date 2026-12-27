@@ -16,3 +16,21 @@ export function nextNormalChromeTapAction(
 	if (!revealed && !actionsShown) return "expand";
 	return "hide";
 }
+
+/**
+ * Markdown 叠加层的点按判据（与阅读器 / PDF 的三态略有不同：默认静止态是
+ * 可见的 6px 把手，第一次点按先收起）。
+ *
+ * 开启「工具栏全隐藏」或「浮动目录条全隐藏」后，静止态（既非 chrome-hidden
+ * 也非 chrome-revealed）在画面上已经不可见；此时第一下点按必须直接唤出，
+ * 否则会先落进同样看不见的 chrome-hidden，用户以为「点了没反应」。
+ */
+export function nextMarkdownChromeTapAction(
+	hidden: boolean,
+	revealed: boolean,
+	restVisuallyHidden: boolean,
+): "show" | "hide" {
+	if (hidden) return "show";
+	if (revealed) return "hide";
+	return restVisuallyHidden ? "show" : "hide";
+}

@@ -48,7 +48,7 @@ function resolveHeight(panel: HTMLElement, expression: string): number {
 }
 
 /** 测量期间需要临时覆盖约束；测试环境可能没有 Obsidian 的 DOM 扩展。 */
-function setMeasuredStyle(panel: HTMLElement, property: string, value: string): void {
+export function setMeasuredStyle(panel: HTMLElement, property: string, value: string): void {
  if (typeof panel.setCssProps === 'function') panel.setCssProps({ [property]: value });
  else panel.style.setProperty(property, value);
 }

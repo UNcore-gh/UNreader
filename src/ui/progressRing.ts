@@ -37,10 +37,11 @@ export interface ProgressRingOptions {
 
 const SVG_NS = "http://www.w3.org/2000/svg"
 
-/** 建一枚进度环。返回的元素就是底栏里的第一个子节点（CSS 靠类名定位）。 */
-export function createProgressRing(options: ProgressRingOptions): HTMLElement {
-	const doc = document
-	const ring = createDiv()
+/** 建一枚进度环。返回的元素就是底栏里的第一个子节点（CSS 靠类名定位）。
+ *  `ownerDocument` 省略时沿用主文档；原生侧栏里应传入卡片所属文档。 */
+export function createProgressRing(options: ProgressRingOptions, ownerDocument?: Document): HTMLElement {
+	const doc = ownerDocument ?? document
+	const ring = doc.createElement("div")
 	ring.className = options.cls ? `unreader-ring ${options.cls}` : "unreader-ring"
 
 	const twoState = options.state != null

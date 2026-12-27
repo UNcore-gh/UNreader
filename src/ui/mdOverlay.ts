@@ -70,8 +70,9 @@ import { headerHiddenByUs, bottomBarHiddenByUs } from "./nativeNavPolicy";
 import { NativeNavGuard } from "./nativeNavGuard";
 import { NativeChromeGate } from "./nativeChromeGate";
 import { followHeaderMotion } from "./headerMotion";
+import { nextMarkdownChromeTapAction } from "./chromeTap";
 import { PLUGIN_NAV_HIDDEN_CLASS } from "./nativeNavGuard";
-import { bottomBarOverlap, floatingBottomInset, subscribeKeyboardGeometry, usableBottom } from "./keyboardInset";
+import { bottomBarOverlap, floatingBottomInset, nativeChromeGeometrySignature, subscribeKeyboardGeometry, usableBottom } from "./keyboardInset";
 import type UNreaderPlugin from "../main";
 
 /** 「滚动到多近算抵达本章」的余量（px）：比页首高略大，章标题刚被页首压住时
@@ -337,6 +338,9 @@ export class MdOverlaySession {
 		this.unwatchKb?.();
 		this.unwatchKb = subscribeKeyboardGeometry(this.host, () => {
 			if (!this.host) return;
+			// 键盘弹起/收起必须与 --ur-kb-inset 的去重**分开**：正常收缩档让位量
+			// 恒 0，但键盘在场，侧边工具栏仍要切到贴底态。
+			this.sideNav?.syncKeyboardDock(this.host);
 			const kbInset = floatingBottomInset(this.host);
 			if (kbInset === this.lastKbInset) return;
 			this.lastKbInset = kbInset;
@@ -389,7 +393,7 @@ export class MdOverlaySession {
 			this.nativeHeaderSignature = next;
 			this.scheduleProgressTopResync();
 		});
-		this.nativeHeaderObserver.observe(ownerDoc.body, { attributes: true, attributeFilter: ["class"] });
+		this.nativeHeaderObserver.observe(ownerDoc.body, { attributes: true, attributeFilter: ["class", "style"] });
 
 		// 划词工具条：选中文字 → 官方 `==高亮==` 写回源文件。监听统一挂上，由 controller
 		// 内部按模式早退（编辑 / 源码模式不接管，官方那边有自己的选区行为）。
@@ -493,6 +497,8 @@ export class MdOverlaySession {
 			this.chromeRevealed = false;
 			this.syncChromeHidden();
 		}
+		// 全隐藏类只跟阅读模式走：编辑 / 源码态保持可见入口（与「显示工具栏」同口径）。
+		this.syncFullHideClasses();
 		this.rebindScrollTarget();
 	}
 
@@ -687,6 +693,15 @@ export class MdOverlaySession {
 		} catch { /* ignore */ }
 	}
 
+	/** 常态全隐藏类只在阅读模式挂载：编辑 / 源码态没有「点正文唤出」通路，
+	 *  若把工具栏与目录条藏死就再也找不回入口。模式切换、设置变化都从这里重算。 */
+	private syncFullHideClasses(): void {
+		const appearance = this.plugin.settings.appearance;
+		const preview = this.mode === "preview";
+		this.host?.toggleClass("normal-mode-full-hide-toolbar", preview && appearance?.normalModeFullHideToolbar === true);
+		this.host?.toggleClass("normal-mode-full-hide-toc-rail", preview && appearance?.normalModeFullHideTocRail === true);
+	}
+
 	/** 布局 / 官方导航形态变化后的轻量重排。
 	 *
 	 *  `is-floating-nav` 是 body 级类，切设置时不一定伴随滚动，也不保证由页面
@@ -709,6 +724,7 @@ export class MdOverlaySession {
 		this.progressEl?.toggleClass("is-off", s.mdOverlayShowProgress === false);
 		this.sideNav?.setRailVisible(s.mdOverlayShowTocRail !== false);
 		this.host?.style.setProperty("--unreader-rail-scale", String(s.appearance?.railScale ?? 1));
+		this.syncFullHideClasses();
 		if (s.mdOverlayImmersive === false && this.immersed) this.exitImmersion();
 		else this.syncImmersionSwitch();
 		this.syncNativeNavClasses();
@@ -722,8 +738,8 @@ export class MdOverlaySession {
 		this.requestUpdate();
 	}
 
-	/** **只**重刷阅读外观（字体 / 字号 / 行距 / 字距）进抽屉 —— 与阅读器
-	 *  `refreshAppearance()` 同语义，但**不做** `applySettings` 的全量重算（字体晚到 /
+	/** **只**重刷阅读外观（字体 / 字号 / 行距 / 字距）进抽屉，并同步常态全隐藏类 ——
+	 *  与阅读器 `refreshAppearance()` 同语义，但**不做** `applySettings` 的全量重算（字体晚到 /
 	 *  外部资源同步会频繁触发它，把沉浸态等一并重估既无必要、也可能闪一下）。
 	 *
 	 *  为什么必须单独有一条（用户 2026-10-12 报「md 高亮侧栏的字体应该跟插件设置一致、
@@ -734,6 +750,7 @@ export class MdOverlaySession {
 	 *  但**只读 markdown 笔记、根本没开阅读器**的用户 `getActiveReader()` 恒为 null
 	 *  ⇒ md 抽屉会永远停在回落值上。这条给 md 补上同一针。 */
 	refreshAppearance(): void {
+		this.syncFullHideClasses();
 		try { this.sidePanel?.syncAppearance(this.plugin.settings.appearance); } catch { /* ignore */ }
 	}
 
@@ -1127,6 +1144,7 @@ export class MdOverlaySession {
 	};
 
 	/** 全文类 AI 任务的正文根 = 官方阅读模式的渲染区（`.markdown-preview-sizer`）。 */
+
 	private getFullTextRoot(): { title: string; root: HTMLElement; onApplied: () => void } | null {
 		const reading = this.view?.contentEl?.querySelector(".markdown-reading-view");
 		if (!(reading instanceof HTMLElement)) return null;
@@ -2197,6 +2215,7 @@ export class MdOverlaySession {
 			this.lastKbInset = kbInset;
 			host.style.setProperty("--ur-kb-inset", `${kbInset}px`);
 		}
+		this.sideNav?.syncKeyboardDock(host);
 		// 左上角灯绳：host inset:0 铺满 leaf，坐标原点即 leaf 顶，无需像 readerView 那样
 		// 换算 root 偏移。**灯绳是唯一允许跟随页首上移的元素** —— 它是进入 / 退出全沉浸
 		// 的唯一入口，页首藏起来后若还停在原位，用户既看不见也够不着。所以这里刻意用
@@ -2233,9 +2252,10 @@ export class MdOverlaySession {
 	private nativeHeaderLayoutSignature(doc: Document): string {
 		const body = doc.body?.classList;
 		if (!body) return "";
-		return ["is-hidden-nav", "show-view-header", "is-floating-nav", "is-phone", "is-tablet", "is-mobile", "auto-full-screen"]
+		const classes = ["is-hidden-nav", "show-view-header", "is-floating-nav", "is-phone", "is-tablet", "is-mobile", "auto-full-screen"]
 			.map(name => body.contains(name) ? "1" : "0")
 			.join("");
+		return `${classes}|${nativeChromeGeometrySignature(doc)}`;
 	}
 
 	/** 页首动画期间逐帧跟随灯绳与进度条，结束时重测一次稳定值；抽屉继续留在原位。 */
@@ -2488,14 +2508,16 @@ export class MdOverlaySession {
 			this.aiPanel?.close();
 			return;
 		}
-		if (this.chromeHidden) {
+		const appearance = this.plugin.settings.appearance;
+		const restVisuallyHidden = appearance?.normalModeFullHideToolbar === true
+			|| appearance?.normalModeFullHideTocRail === true;
+		const action = nextMarkdownChromeTapAction(this.chromeHidden, this.chromeRevealed, restVisuallyHidden);
+		if (action === "show") {
 			this.chromeHidden = false;
 			this.chromeRevealed = true;
-		} else if (this.chromeRevealed) {
-			this.chromeHidden = true;
-			this.chromeRevealed = false;
 		} else {
 			this.chromeHidden = true;
+			this.chromeRevealed = false;
 		}
 		this.syncChromeHidden();
 	}
@@ -2697,6 +2719,7 @@ export class MdOverlayManager {
 	applySettingsAll(): void {
 		for (const session of this.sessions.values()) session.applySettings();
 	}
+
 
 	getNativeSidebarContext(leaf?: WorkspaceLeaf | null): NativeSidebarContext | null {
 		const target = leaf ?? tryGetActiveLeaf(this.app.workspace);

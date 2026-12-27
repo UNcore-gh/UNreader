@@ -1,4 +1,30 @@
 {
+	"1.0.15": {
+		"title": {
+			"zh": "移动阅读与 Obsidian 1.16 适配",
+			"en": "Mobile reading and Obsidian 1.16 support"
+		},
+		"summary": {
+			"zh": "移动端首次轻点批注即可进入编辑，拖选和键盘避让更稳；同时适配 Obsidian 1.16 的独立原生侧栏，并加强 EPUB/MOBI 章节内容清理。",
+			"en": "The first tap opens annotation editing on mobile, with steadier text selection and keyboard clearance. This release also adapts to Obsidian 1.16 native sidebar windows and strengthens EPUB/MOBI chapter sanitization."
+		},
+		"items": {
+			"zh": [
+				"手机和平板第一次轻点批注即可打开并聚焦输入框；已有批注编辑、拖选和键盘弹起期间的工具栏更稳定。",
+				"适配 Obsidian 1.16 设置页与原生侧栏的独立窗口，改进批注面板、剪贴板、焦点管理和键盘避让。",
+				"常态阅读可分别选择完全隐藏左侧工具栏或右侧浮动目录条。",
+				"EPUB/MOBI 章节进入阅读页前会清理脚本、事件属性、危险链接和表单内容，同时保留正常正文和标注功能。",
+				"优化长书章节定位与高亮索引，减少处理大量章节时的重复查找；正文内横向滚动也不会误触发 Obsidian 侧栏手势。"
+			],
+			"en": [
+				"On phones and tablets, the first tap opens and focuses annotation editing. Existing-comment editing, text selection, and toolbar behavior while the keyboard opens are steadier.",
+				"Adapt to Obsidian 1.16 Settings and native sidebars in separate windows, with improved annotation panels, clipboard handling, focus management, and keyboard clearance.",
+				"In normal reading mode, hide the left toolbar or the right floating table of contents independently.",
+				"Remove scripts, event handlers, dangerous links, and form content from EPUB/MOBI chapters before they enter the reader, while preserving normal text and annotation features.",
+				"Reduce repeated work when locating chapters and indexing highlights in long books. Horizontal scrolling inside content no longer triggers the Obsidian sidebar gesture."
+			]
+		}
+	},
 	"1.0.14": {
 		"title": {
 			"zh": "设置页重构与阅读交互打磨",

@@ -56,14 +56,17 @@
  *  iframe 上下文里调用时必须显式传宿主文档 —— iframe 内部永远没有 `.modal-container`。 */
 function resolveDoc(doc: Document | null | undefined): Document | null {
 	if (doc) return doc;
+	// 1.16 原生侧栏 / 设置页会把弹窗放进当前活动子窗口；未显式传 doc 的调用也要
+	// 跟着前台窗口走，否则会把子窗口里的弹窗误判成“没有模态框”。
+	const active = typeof activeDocument !== "undefined" ? activeDocument : undefined;
+	if (active) return active;
 	return typeof document !== "undefined" ? document : null;
 }
 
 /** 文档里是否挂着核心模态框（命令面板 / 快速切换 / 设置 / 任意 `Modal` 子类）。
  *
  *  查询失败一律当「没有」：判据本身出错时不能把阅读器的键盘交互整体锁死。 */
-export function hasCoreModal(doc?: Document | null): boolean {
-	const d = resolveDoc(doc);
+function docHasCoreModal(d: Document | null): boolean {
 	if (!d) return false;
 	try {
 		return d.querySelector(".modal-container") !== null;
@@ -72,11 +75,21 @@ export function hasCoreModal(doc?: Document | null): boolean {
 	}
 }
 
+export function hasCoreModal(doc?: Document | null): boolean {
+	const own = resolveDoc(doc);
+	if (docHasCoreModal(own)) return true;
+	// 1.16 会把设置 / 原生侧栏放进独立窗口；调用方即使传了阅读器自己的主文档，
+	// 只要当前真正获得焦点的子窗口里开着模态框，也不能再把焦点抢回阅读器。
+	const active = typeof activeDocument !== "undefined" ? activeDocument : null;
+	return !!active && active !== own && docHasCoreModal(active);
+}
+
 /** 节点自身或其子树里是否是模态框容器（判定单个变更节点，不做文档级查询）。 */
 function nodeIsModalContainer(n: Node): boolean {
-	if (!n.instanceOf(Element)) return false;
+	if (n.nodeType !== 1) return false;
+	const el = n as Element;
 	try {
-		return n.classList.contains("modal-container") || n.querySelector(".modal-container") !== null;
+		return el.classList.contains("modal-container") || el.querySelector(".modal-container") !== null;
 	} catch {
 		return false;
 	}
@@ -94,7 +107,7 @@ function nodeIsModalContainer(n: Node): boolean {
 export function watchCoreModal(onOpen: () => void, doc?: Document | null): () => void {
 	const d = resolveDoc(doc);
 	if (!d || typeof MutationObserver === "undefined") return () => { /* noop */ };
-	let open = hasCoreModal(d);
+	let open = docHasCoreModal(d);
 	let mo: MutationObserver | null = null;
 	try {
 		mo = new MutationObserver(muts => {

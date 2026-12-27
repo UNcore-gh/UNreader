@@ -9,6 +9,7 @@ import type { MarkdownNoteListItem } from "../types";
 import { createCardActionButton } from "./cardActions";
 import { mountCardThumb, type CardThumb } from "./cardThumb";
 import { attachCardDetails, type CardDetailRow, type CardDetailSection, type CardDetailsContent } from "./cardDetailsPopover";
+import { writeClipboardText } from "../core/domRealm";
 import { formatReadingDuration, getReadingStat, noteStatKey } from "../core/readingStatsStore";
 import { formatWordCount } from "../core/wordCount";
 
@@ -143,9 +144,10 @@ function capStarredGroupHeight(group: HTMLElement): void {
 	}
 	const cap = cards.slice(0, STARRED_NOTE_VISIBLE_LIMIT);
 	if (!cap.length) return;
-	const gap = Number.parseFloat(getComputedStyle(group).rowGap || getComputedStyle(group).gap || "0") || 0;
-	const total = cap.reduce((sum, el) => sum + el.offsetHeight, 0) + gap * (cap.length - 1);
 	const win = group.ownerDocument.defaultView ?? window;
+	const computed = win.getComputedStyle(group);
+	const gap = Number.parseFloat(computed.rowGap || computed.gap || "0") || 0;
+	const total = cap.reduce((sum, el) => sum + el.offsetHeight, 0) + gap * (cap.length - 1);
 	const mobileLimit = win.matchMedia?.("(max-width: 600px)").matches ? win.innerHeight * 0.38 : Number.POSITIVE_INFINITY;
 	group.style.maxHeight = `${Math.ceil(Math.min(total, mobileLimit))}px`;
 }
@@ -266,7 +268,7 @@ function appendCard(
 	const copy = createNoteAction(actionsEl, "unreader-note-copy", "copy", "复", "复制路径");
 	copy.addEventListener("click", e => {
 		e.stopPropagation();
-		void copyNotePath(item.path);
+		void copyNotePath(item.path, card);
 	});
 
 	if (actions.onRevealInFolder) {
@@ -318,12 +320,9 @@ function createNoteAction(
 
 /** 复制笔记路径。剪贴板不可用时静默失败 —— 侧栏里弹一条错误提示比「没复制上」更打扰；
  *  用户可再用系统菜单复制。 */
-async function copyNotePath(path: string): Promise<void> {
-	try {
-		await navigator.clipboard.writeText(path);
-	} catch {
-		/* 无剪贴板权限 / 非安全上下文：忽略 */
-	}
+async function copyNotePath(path: string, owner: HTMLElement): Promise<void> {
+	/* 无剪贴板权限 / 非安全上下文：静默失败。 */
+	await writeClipboardText(path, owner);
 }
 
 /** 笔记卡的详情看板内容。元数据（frontmatter）单独成段 —— 用户 2026-10-13 明确要求。 */

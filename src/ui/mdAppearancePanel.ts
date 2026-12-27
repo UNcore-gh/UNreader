@@ -17,6 +17,7 @@ import { stopContentPopover } from "./growingPopover";
  *  跟着关会一直闪；触屏本来也只靠「点按钮开、点外面关」。 */
 
 import { t, type StrKey } from "../core/i18n";
+import { ownerDocumentOf } from "../core/domRealm";
 
 export interface MdAppearanceState {
 	/** 右缘浮动目录条显隐（`mdOverlayShowTocRail`） */
@@ -61,6 +62,7 @@ export class MdAppearancePanel {
 	/** 打开后的短窗口内忽略外部 pointerdown（覆盖点击触发按钮时的同一次指针事件链）。 */
 	private ignoreOutsideUntil = 0;
 	private renderedState: MdAppearanceState | null = null;
+	private outsideDoc: Document | null = null;
 
 	constructor(options: MdAppearancePanelOptions) {
 		this.options = options;
@@ -73,7 +75,8 @@ export class MdAppearancePanel {
 		this.render();
 		this.containerEl.addClass("is-open");
 		openFloatingPanel(this.containerEl, () => this.close());
-		document.addEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = ownerDocumentOf(this.containerEl);
+		this.outsideDoc.addEventListener("pointerdown", this.onDocPointerDown, true);
 		this.options.onOpenChange?.(true);
 	}
 
@@ -82,7 +85,8 @@ export class MdAppearancePanel {
 		stopContentPopover(this.containerEl);
 		if (!this.containerEl.hasClass("is-open")) return;
 		this.containerEl.removeClass("is-open");
-		document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		(this.outsideDoc ?? ownerDocumentOf(this.containerEl)).removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = null;
 		this.options.onOpenChange?.(false);
 	}
 
@@ -120,7 +124,8 @@ export class MdAppearancePanel {
 	/** 卸载清场：面板被拆掉时必须摘掉 document 级监听（宿主是官方视图，不能留残留）。 */
 	dispose(): void {
 		this.close();
-		document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc?.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = null;
 		this.containerEl.remove();
 	}
 

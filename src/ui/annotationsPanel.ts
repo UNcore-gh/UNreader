@@ -20,6 +20,7 @@ import { attachCardDetails, hideCardDetails, type CardDetailRow, type CardDetail
 import { bookStatKey, feedStatKey, formatReadingDuration, getReadingStat } from "../core/readingStatsStore";
 import { adjustNativeSidebarScrollTop } from "../core/nativeSidebarState";
 import { createCardActionButton } from "./cardActions";
+import { ownerDocumentOf, ownerWindowOf, writeClipboardText } from "../core/domRealm";
 
 type PanelMode = "annotations" | "bookshelf" | "feeds" | "notes";
 
@@ -153,8 +154,8 @@ export interface AnnotationsPanelActions {
  */
 
 /** 触屏（粗指针）判定：单击直接跳转、不加双击延迟，否则每次点书签/高亮都慢 220ms */
-function isCoarse(): boolean {
-	try { return window.matchMedia?.("(pointer: coarse)")?.matches ?? false } catch { return false }
+function isCoarse(win: Window): boolean {
+	try { return win.matchMedia?.("(pointer: coarse)")?.matches ?? false } catch { return false }
 }
 
 function formatFeedDate(timestamp: number): string {
@@ -355,7 +356,8 @@ export class AnnotationsPanel {
 			const key = this.cardKey(card);
 			if (key) cards.set(key, card);
 		}
-		const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const active = this.ownerDoc().activeElement;
+		const focused = active && active.nodeType === 1 ? active as HTMLElement : null;
 		const focusedCard = focused?.closest<HTMLElement>(CARD_SELECTOR) ?? null;
 		return {
 			cards,
@@ -433,6 +435,15 @@ export class AnnotationsPanel {
 	/** 展开按钮「实测重定」的合并帧句柄（见 scheduleSettleExpand） */
 	private settleRaf: number | null = null;
 	private revealSequence = 0;
+	private migrationStop: (() => void) | null = null;
+
+	private ownerDoc(): Document {
+		return ownerDocumentOf(this.containerEl);
+	}
+
+	private ownerWin(): Window {
+		return ownerWindowOf(this.containerEl);
+	}
 
 	/**
 	 * 让正在编辑的块一直停在**可用区**内（可用区底边 = 键盘顶 / 键盘上方原生栏顶 / 面板底的最小值）。
@@ -454,7 +465,8 @@ export class AnnotationsPanel {
 		const basePad = editorEl.offsetHeight + 28;
 		// 「额外的」留白只在滚动余量确实不够时按缺口增量补足（见 reveal）。
 		// 上界取视口高：任何真实缺口都不可能超过可用区高度，这条界同时保证它必然收敛。
-		const padCap = Math.max(200, window.innerHeight || 800);
+		const win = this.ownerWin();
+		const padCap = Math.max(200, win.innerHeight || 800);
 		let extraPad = 0;
 		scrollEl.style.paddingBottom = `${basePad}px`;
 		const reveal = (): void => {
@@ -475,10 +487,10 @@ export class AnnotationsPanel {
 		};
 		// 立即 + 下一帧各来一次（展开会改变列表高度），随后交给几何订阅（含收敛梯子）
 		reveal();
-		const raf = window.requestAnimationFrame(reveal);
+		const raf = win.requestAnimationFrame(reveal);
 		const unwatch = subscribeKeyboardGeometry(scrollEl, reveal);
 		this.revealCleanup = () => {
-			window.cancelAnimationFrame(raf);
+			win.cancelAnimationFrame(raf);
 			unwatch();
 			scrollEl.style.paddingBottom = prevPad;
 		};
@@ -576,20 +588,25 @@ export class AnnotationsPanel {
 		grip.addEventListener("pointerdown", e => {
 			e.preventDefault();
 			e.stopPropagation();
+			const win = this.ownerWin();
 			const startY = e.clientY;
 			const startH = this.containerEl.offsetHeight;
 			const maxH = Math.max(260, (this.containerEl.parentElement?.clientHeight ?? 900) - 80);
+			try { grip.setPointerCapture(e.pointerId); } catch { /* 旧 WebView 可无指针捕获 */ }
 			const move = (ev: PointerEvent): void => {
 				const h = Math.round(Math.max(220, Math.min(maxH, startH + (ev.clientY - startY))));
 				this.applyHeight(h);
 			};
 			const up = (): void => {
-				window.removeEventListener("pointermove", move);
-				window.removeEventListener("pointerup", up);
+				win.removeEventListener("pointermove", move);
+				win.removeEventListener("pointerup", up);
+				win.removeEventListener("pointercancel", up);
+				try { if (grip.hasPointerCapture(e.pointerId)) grip.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
 				this.actions.onHeightChange?.(this.currentHeight);
 			};
-			window.addEventListener("pointermove", move);
-			window.addEventListener("pointerup", up);
+			win.addEventListener("pointermove", move);
+			win.addEventListener("pointerup", up);
+			win.addEventListener("pointercancel", up);
 		});
 		grip.addEventListener("dblclick", e => {
 			e.stopPropagation();
@@ -603,27 +620,38 @@ export class AnnotationsPanel {
 		widthGrip.addEventListener("pointerdown", e => {
 			e.preventDefault();
 			e.stopPropagation();
+			const win = this.ownerWin();
 			const startX = e.clientX;
 			const startW = this.containerEl.offsetWidth;
 			const parentW = this.containerEl.parentElement?.clientWidth ?? 1200;
 			const maxW = Math.max(300, Math.min(parentW - 60, Math.floor(parentW * 0.86)));
+			try { widthGrip.setPointerCapture(e.pointerId); } catch { /* 旧 WebView 可无指针捕获 */ }
 			const move = (ev: PointerEvent): void => {
 				const w = Math.round(Math.max(240, Math.min(maxW, startW + (ev.clientX - startX))));
 				this.applyWidth(w);
 			};
 			const up = (): void => {
-				window.removeEventListener("pointermove", move);
-				window.removeEventListener("pointerup", up);
+				win.removeEventListener("pointermove", move);
+				win.removeEventListener("pointerup", up);
+				win.removeEventListener("pointercancel", up);
+				try { if (widthGrip.hasPointerCapture(e.pointerId)) widthGrip.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
 				this.actions.onWidthChange?.(this.currentWidth);
 			};
-			window.addEventListener("pointermove", move);
-			window.addEventListener("pointerup", up);
+			win.addEventListener("pointermove", move);
+			win.addEventListener("pointerup", up);
+			win.addEventListener("pointercancel", up);
 		});
 		widthGrip.addEventListener("dblclick", e => {
 			e.stopPropagation();
 			this.applyWidth(null);
 			this.actions.onWidthChange?.(null);
 		});
+		const container = this.containerEl as HTMLElement & {
+			onWindowMigrated?: (listener: (win: Window) => unknown) => () => void;
+		};
+		if (typeof container.onWindowMigrated === "function") {
+			this.migrationStop = container.onWindowMigrated(() => this.onWindowMigrated());
+		}
 		this.syncModeChrome();
 	}
 
@@ -683,7 +711,7 @@ export class AnnotationsPanel {
 	 *  取 body 的类而不是 Platform.isPhone，是为了与样式表里的 `body.is-phone` 分支
 	 *  **永远同源** —— 两处判据一旦漂移，就会出现「样式按手机走、JS 按桌面走」的错位。 */
 	private isPhoneLayout(): boolean {
-		try { return document.body.classList.contains("is-phone"); } catch { return false }
+		try { return this.ownerDoc().body?.classList.contains("is-phone") ?? false; } catch { return false }
 	}
 
 	private applyWidth(px: number | null): void {
@@ -914,12 +942,13 @@ export class AnnotationsPanel {
 		if (!this.isOpen()) this.show();
 		const contextKey = this.actions.getAnnotationContextKey?.() ?? null;
 		const item = this.annotationData.highlights.find(highlight => highlight.anchor === anchor);
+		const win = this.ownerWin();
 		const attempt = (tries = 0): void => {
 			if (sequence !== this.revealSequence || !this.isOpen()) return;
 			const row = [...this.listEl.querySelectorAll<HTMLElement>(".unreader-anno-row--highlight")]
 				.find(candidate => candidate.dataset.annotationAnchor === anchor);
 			if (!row) {
-				if (tries < 30) window.requestAnimationFrame(() => attempt(tries + 1));
+				if (tries < 30) win.requestAnimationFrame(() => attempt(tries + 1));
 				return;
 			}
 			for (const previous of this.listEl.querySelectorAll<HTMLElement>(".unreader-anno-row.is-revealed")) {
@@ -939,7 +968,7 @@ export class AnnotationsPanel {
 			// 所以只让侧栏卡片获得焦点，桌面宽屏才顺带把正文滚到对应位置。
 			if (!Platform.isMobile && item) this.actions.onJump(anchor, item.text, contextKey);
 		};
-		window.requestAnimationFrame(() => attempt());
+		win.requestAnimationFrame(() => attempt());
 	}
 
 	/** 回选内容页（书架 / 订阅 / 笔记）。pickerMode 有且本实例有该页就落它，否则落
@@ -952,6 +981,8 @@ export class AnnotationsPanel {
 	}
 
 	dispose(): void {
+		this.migrationStop?.();
+		this.migrationStop = null;
 		disposeMarkdownNotesLayout(this.listEl);
 		this.stopFeedListRendering();
 		this.disconnectShelfPreviews();
@@ -970,6 +1001,18 @@ export class AnnotationsPanel {
 		this.feedListSentinel = null;
 		this.feedListState = null;
 		this.feedListGeneration++;
+	}
+
+	/** 原生侧栏把整棵 DOM 从主文档迁入子窗口后，观察器和浮动层必须重新跟随新窗口。 */
+	private onWindowMigrated(): void {
+		hideCardDetails(this.ownerDoc());
+		this.stopEditorReveal();
+		if (this.feedListState && this.feedListSentinel) this.observeFeedListSentinel(this.feedListSentinel);
+		else this.stopFeedListRendering();
+		this.disconnectShelfPreviews();
+		this.reattachCardThumbObservers();
+		refreshMarkdownNotesLayout(this.listEl);
+		this.scheduleSettleExpand();
 	}
 
 	private renderAnnotations(): void {
@@ -1025,7 +1068,7 @@ export class AnnotationsPanel {
 		this.disconnectShelfPreviews();
 		// 重渲染会让旧卡片连同它的悬停接线一起消失：浮层是 body 上的单例、用 fixed 定位，
 		// 不主动收就会留在屏幕上（列表换了，看板还写着上一批卡片的数据）。
-		hideCardDetails();
+		hideCardDetails(this.ownerDoc());
 		this.listEl.empty();
 		this.bookmarkPageEls = [];
 		const allEntries = this.actions.getBookshelfEntries?.() ?? [];
@@ -1136,7 +1179,7 @@ export class AnnotationsPanel {
 			}
 			menu.onHide(() => this.actions.onHoldAutoClose?.(false));
 			const rect = button.getBoundingClientRect();
-			menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+			menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, this.ownerDoc());
 		});
 	}
 
@@ -1151,7 +1194,7 @@ export class AnnotationsPanel {
 		this.disconnectShelfPreviews();
 		this.stopFeedListRendering();
 		this.stopEditorReveal();
-		hideCardDetails();
+		hideCardDetails(this.ownerDoc());
 		this.listEl.empty();
 		this.bookmarkPageEls = [];
 		const feeds = this.actions.getFeeds?.() ?? [];
@@ -1241,21 +1284,33 @@ export class AnnotationsPanel {
 		};
 		const done = this.appendFeedChunk();
 		if (done) { this.finishStableCardUpdate(stableCards); return; }
-		if (typeof IntersectionObserver === "undefined") {
+		this.feedListSentinel = list.createDiv({ cls: "unreader-feed-load-more" });
+		if (!this.observeFeedListSentinel(this.feedListSentinel)) {
+			this.feedListSentinel.remove();
+			this.feedListSentinel = null;
 			while (!this.appendFeedChunk()) { /* 旧环境一次性完成，保持功能可用 */ }
 			this.finishStableCardUpdate(stableCards);
 			return;
 		}
-		this.feedListObserver = new IntersectionObserver(records => {
+		this.finishStableCardUpdate(stableCards);
+	}
+
+	/** 在面板当前所属窗口创建/迁移无限滚动观察器；旧 WebView 无此能力时返回 false。 */
+	private observeFeedListSentinel(sentinel: HTMLElement): boolean {
+		try { this.feedListObserver?.disconnect(); } catch { /* ignore */ }
+		this.feedListObserver = null;
+		const ObserverCtor = (this.ownerWin() as Window & { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+			?? (typeof IntersectionObserver === "undefined" ? undefined : IntersectionObserver);
+		if (!ObserverCtor) return false;
+		this.feedListObserver = new ObserverCtor(records => {
 			if (!records.some(record => record.isIntersecting)) return;
 			if (this.appendFeedChunk()) return;
-			const sentinel = this.feedListSentinel;
+			const current = this.feedListSentinel;
 			const state = this.feedListState;
-			if (sentinel && state) state.list.appendChild(sentinel);
+			if (current && state) state.list.appendChild(current);
 		}, { root: this.listEl, rootMargin: "480px 0px" });
-		this.feedListSentinel = list.createDiv({ cls: "unreader-feed-load-more" });
-		this.feedListObserver.observe(this.feedListSentinel);
-		this.finishStableCardUpdate(stableCards);
+		this.feedListObserver.observe(sentinel);
+		return true;
 	}
 
 	/** 第四板块：只列最近阅读与星标 Markdown 笔记，不扫描/展示全库。
@@ -1266,7 +1321,7 @@ export class AnnotationsPanel {
 		this.disconnectShelfPreviews();
 		this.stopFeedListRendering();
 		this.stopEditorReveal();
-		hideCardDetails();
+		hideCardDetails(this.ownerDoc());
 		this.listEl.empty();
 		this.bookmarkPageEls = [];
 		renderMarkdownNotes(this.listEl, this.actions.getMarkdownNotes?.() ?? { recent: [], starred: [] }, {
@@ -1330,7 +1385,7 @@ export class AnnotationsPanel {
 			}
 			menu.onHide(() => this.actions.onHoldAutoClose?.(false));
 			const rect = button.getBoundingClientRect();
-			menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+			menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, this.ownerDoc());
 		});
 	}
 
@@ -1349,7 +1404,7 @@ export class AnnotationsPanel {
 		}
 		const chunkSize = 48;
 		const end = Math.min(state.entries.length, state.nextIndex + chunkSize);
-		const fragment = createFragment();
+		const fragment = this.ownerDoc().createDocumentFragment();
 		for (let index = state.nextIndex; index < end; index++) {
 			const entry = state.entries[index];
 			if (!entry) continue;
@@ -1365,7 +1420,7 @@ export class AnnotationsPanel {
 	}
 
 	private feedEntryCard(entry: FeedEntry, feed: FeedSubscription | null, current: { feedId: string; entryId: string } | null): HTMLElement {
-		const card = createDiv();
+		const card = this.ownerDoc().createElement("div");
 		card.className = "unreader-feed-card";
 		card.dataset.feedId = entry.feedId;
 		card.dataset.entryId = entry.id;
@@ -1409,7 +1464,7 @@ export class AnnotationsPanel {
 		if (sourceName) summaryEl.createSpan({ cls: "unreader-feed-card-source-name", text: sourceName });
 		// 用原生文本节点而不是 obsidian 的 `appendText()`：那个扩展在三个探针的 stub 里没有
 		// （2026-10-13 实测：`summaryEl.appendText is not a function` 直接把 `test:feed` 打成 0/0）。
-		summaryEl.appendChild(document.createTextNode(entry.summary || "暂无摘要"));
+		summaryEl.appendChild(this.ownerDoc().createTextNode(entry.summary || "暂无摘要"));
 
 		// 底栏只放两样东西：**最左一枚阅读进度环** + **最右一组动作钮**。
 		// 其余信息（订阅源 / 作者 / 日期 / 正文状态 / 音频时长 / 进度文字）全部移进
@@ -1426,7 +1481,7 @@ export class AnnotationsPanel {
 				? "未读 · 阅读进度 0%"
 				: `阅读进度 ${progressPercent}%`,
 			cls: "unreader-feed-ring",
-		});
+		}, this.ownerDoc());
 		foot.appendChild(ring);
 
 		// 操作按钮在通栏底栏末端 —— 三类卡同一位置（书架 ⋯/钉、笔记三钮同在此栏）。
@@ -1562,7 +1617,7 @@ export class AnnotationsPanel {
 			fraction: entry.progress,
 			label: percent > 0 ? `阅读进度 ${percent}%` : "尚未阅读",
 			cls: "unreader-shelf-ring",
-		});
+		}, this.ownerDoc());
 		foot.appendChild(ring);
 		const cardActions = foot.createDiv({ cls: "unreader-shelf-card-actions" });
 		const annotations = createCardActionButton(cardActions, { cls: "unreader-card-annotations", icon: "highlighter", fallback: "▰", label: "查看标注" });
@@ -1643,9 +1698,11 @@ export class AnnotationsPanel {
 			e.stopPropagation();
 			this.shelfDragCleanup?.();
 			card.addClass("is-dragging");
+			const win = this.ownerWin();
+			try { handle.setPointerCapture(e.pointerId); } catch { /* 旧 WebView 可无指针捕获 */ }
 			const move = (ev: PointerEvent): void => {
 				const cards = Array.from(group.children).filter(
-					(child): child is HTMLElement => child.instanceOf(HTMLElement) && child !== card && child.hasClass("unreader-shelf-card"),
+					(child): child is HTMLElement => child.nodeType === 1 && child !== card && child.hasClass("unreader-shelf-card"),
 				);
 				const before = cards.find(child => {
 					const rect = child.getBoundingClientRect();
@@ -1655,9 +1712,10 @@ export class AnnotationsPanel {
 				else group.appendChild(card);
 			};
 			const finish = (): void => {
-				window.removeEventListener("pointermove", move);
-				window.removeEventListener("pointerup", finish);
-				window.removeEventListener("pointercancel", finish);
+				win.removeEventListener("pointermove", move);
+				win.removeEventListener("pointerup", finish);
+				win.removeEventListener("pointercancel", finish);
+				try { if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
 				card.removeClass("is-dragging");
 				card.dataset.draggedAt = String(Date.now());
 				this.shelfDragCleanup = null;
@@ -1666,9 +1724,9 @@ export class AnnotationsPanel {
 					.filter((path): path is string => !!path);
 				this.actions.onBookshelfReorder?.(paths);
 			};
-			window.addEventListener("pointermove", move);
-			window.addEventListener("pointerup", finish);
-			window.addEventListener("pointercancel", finish);
+			win.addEventListener("pointermove", move);
+			win.addEventListener("pointerup", finish);
+			win.addEventListener("pointercancel", finish);
 			this.shelfDragCleanup = finish;
 		});
 	}
@@ -1735,7 +1793,7 @@ export class AnnotationsPanel {
 	/** 大图预览：挂在 body 上的浮层（抽屉是 `overflow:hidden`，挂在列表里会被裁掉），
 	 *  点任意处或 Esc 关闭。 */
 	private openShotPreview(url: string): void {
-		const doc = this.containerEl.ownerDocument;
+		const doc = this.ownerDoc();
 		const el = doc.body.createDiv({ cls: "unreader-shot-lightbox" });
 		el.createEl("img", { attr: { src: url, alt: "截图" } });
 		const close = (): void => {
@@ -1768,7 +1826,7 @@ export class AnnotationsPanel {
 		li.addEventListener("click", e => {
 			const me = e as MouseEvent;
 			// 触屏：单击直接跳转（无 hover 预览，无需等双击判定）
-			if (isCoarse()) {
+			if (isCoarse(this.ownerWin())) {
 				e.stopPropagation();
 				this.actions.onJump(h.anchor, h.text, contextKey);
 				return;
@@ -1918,7 +1976,7 @@ export class AnnotationsPanel {
 	/** 把实测重定合并到下一帧（拖拽宽度时 `applyWidth` 每帧都会被调）。 */
 	private scheduleSettleExpand(): void {
 		if (this.settleRaf !== null) return;
-		const win = this.containerEl.ownerDocument?.defaultView ?? window;
+		const win = this.ownerWin();
 		this.settleRaf = win.requestAnimationFrame(() => {
 			this.settleRaf = null;
 			this.settleExpandButtons();
@@ -1929,9 +1987,10 @@ export class AnnotationsPanel {
 	private selectRowText(li: HTMLElement): void {
 		const texts = li.querySelector<HTMLElement>(".unreader-anno-texts");
 		if (!texts) return;
-		const range = document.createRange();
+		const doc = this.ownerDoc();
+		const range = doc.createRange();
 		range.selectNodeContents(texts);
-		const sel = window.getSelection();
+		const sel = this.ownerWin().getSelection();
 		if (sel) {
 			sel.removeAllRanges();
 			sel.addRange(range);
@@ -1940,23 +1999,7 @@ export class AnnotationsPanel {
 
 	/** 复制文字到剪贴板，成功后按钮图标短暂变为 ✓ */
 	private async copyText(text: string, btn: HTMLElement): Promise<void> {
-		try {
-			await navigator.clipboard.writeText(text);
-		} catch {
-			// 兜底：隐藏 textarea 方案（离屏定位在 .unreader-copy-bridge 类里给）
-			const ta = createEl("textarea");
-			ta.value = text;
-			ta.className = "unreader-copy-bridge";
-			document.body.appendChild(ta);
-			ta.select();
-			// `document.execCommand` 已被标准废弃，这里是 `navigator.clipboard` 失败后的
-			// **兜底**（非安全上下文 / 老 WebView）：没有等价替代品，且只在异常路径上跑。
-			// 按结构类型取用，免得这条兜底一直挂在废弃清单里。
-			try {
-				(document as unknown as { execCommand?: (command: string) => boolean }).execCommand?.("copy")
-			} catch { /* ignore */ }
-			ta.remove();
-		}
+		await writeClipboardText(text, this.containerEl);
 		btn.addClass("is-copied");
 		try { setIcon(btn, "check"); } catch { btn.setText("✓"); }
 		window.setTimeout(() => {
@@ -2039,7 +2082,7 @@ export class AnnotationsPanel {
 		li.addEventListener("click", e => {
 			const me = e as MouseEvent;
 			// 触屏：单击直接跳转（无 hover 预览，无需等双击判定）
-			if (isCoarse()) {
+			if (isCoarse(this.ownerWin())) {
 				e.stopPropagation();
 				this.actions.onJump(b.anchor, undefined, contextKey);
 				return;

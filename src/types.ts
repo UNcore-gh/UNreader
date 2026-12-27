@@ -56,6 +56,10 @@ export interface AppearanceSettings {
 	normalModeShowBottomBar: boolean
 	/** 常态模式：滚动方向是否自动隐藏/唤出工具层。 */
 	normalModeScrollHide: boolean
+	/** 常态模式收起（半隐藏）时，是否把侧边工具栏彻底隐藏（不保留 6px 把手与悬停热区）。 */
+	normalModeFullHideToolbar: boolean
+	/** 常态模式收起（半隐藏）时，是否把右缘浮动目录条彻底隐藏（不保留淡化短横与悬停热区）。 */
+	normalModeFullHideTocRail: boolean
 	/** 常态模式滚动隐藏时，是否连 Obsidian 页首/底栏一起接管。 */
 	normalModeHideNativeChrome: boolean
 	/** 全沉浸模式：是否保留浮动目录短轨及其面板。 */
@@ -98,6 +102,8 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
 	normalModeShowHeader: true,
 	normalModeShowBottomBar: true,
 	normalModeScrollHide: true,
+	normalModeFullHideToolbar: false,
+	normalModeFullHideTocRail: false,
 	normalModeHideNativeChrome: true,
 	fullImmersionShowTocRail: false,
 	fullImmersionShowChapterProgress: false,

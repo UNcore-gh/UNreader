@@ -1156,6 +1156,7 @@ this.registerCommands();
 		if (this.nativeSidebarContextOwner === view || this.nativeSidebarContextOwner === view.leaf) this.updateNativeSidebarContext(null);
 	}
 
+
 	getActiveReader(): UNreaderView | null {
 		// 常规路径：Obsidian 自己的活动视图解析（焦点异常时也可能抛错，一并兜底）
 		let active: UNreaderView | null = null;

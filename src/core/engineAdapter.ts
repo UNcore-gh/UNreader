@@ -26,6 +26,7 @@ import { isTxtFile, makeTxtBook } from "./txtBook";
 import { hasCoreModal, focusModalPrimary } from "./modalFocusGate";
 import { OBSIDIAN_IFRAME_DOM_COMPAT_JS } from "./iframeDomCompat";
 import { bindFrameSidebarTouch } from "./frameSidebarTouch";
+import { sanitizeReaderDocument, sanitizeReaderFragment, stripActiveReaderContent } from "./readerHtmlSanitizer";
 import { isResourceEnabled, resolveResourceReference } from "./resourceStore";
 import { refreshHighlightPalette } from "./obsidianCapabilities";
 import { openExternalLink } from "./externalLink";
@@ -507,7 +508,7 @@ const EXTERNAL_URL_SCHEMES = /^(?:https?|ftp|mailto|tel):/i;
  *  `href_` 是**属性原文**（foliate `#handleLinks` 只给这个），相对地址要靠锚点自己的
  *  `baseURI` 兜 —— Feed 文章的 `<base href="原文地址">` 正是这么让正文里的相对链接
  *  变成对外链接的。命中不了白名单（相对地址、`javascript:`、`obsidian://` 等）返回
- *  null，调用方**不接管**，把行为留给 foliate 自己。 */
+ *  null；章节点击出口必须自行 preventDefault 吞掉，不能再把导航留给 iframe。 */
 function externalUrlOf(raw: unknown, anchor: unknown): string | null {
 	const text = typeof raw === "string" ? raw.trim() : "";
 	if (!text) return null;
@@ -1175,7 +1176,7 @@ export class EngineAdapter {
 	 *  点高亮/按坐标命中时以它为准 —— 别再退回按文本反查（见 renderHighlightIn 注释）。
 	 *  `styled`：元素级光圈（图片/公式/代码块）的就地样式记录，删除/重绘时恢复原值。 */
 	private contHL = new Map<string, { text: string; color: string; els: HTMLElement[]; range?: Range | null; styled?: HLStyledEl[] }>()
-	private contHLByIndex = new Map<number, string[]>()
+	private contHLByIndex = new Map<number, Set<string>>()
 	/** 高亮的判据文本（笔记里存的选中文本）。首绘时 frame 可能尚未就绪，
 	 *  renderHighlightIn 会提前返回；replay 时必须还能拿到它——否则旧格式 CFI
 	 *  （元素边界塔成 `:1`、两端同一文本偏移）在重放时既解不出范围、也没有文本兜底。 */
@@ -1341,12 +1342,31 @@ export class EngineAdapter {
 				const hrefForHandler = resolvedHref ?? raw
 
 				// Heuristic: does this look like a footnote reference?
+				const noteSemantics = [
+					aEl?.getAttribute?.("epub:type") ?? "",
+					aEl?.getAttributeNS?.("http://www.idpf.org/2007/ops", "type") ?? "",
+					aEl?.getAttribute?.("role") ?? "",
+				].join(" ").toLowerCase();
+				const backlink = /\b(?:doc-backlink|backlink)\b/.test(noteSemantics);
+				const computedSuper = (el: Element | null): boolean => {
+					if (!el) return false;
+					try {
+						const va = el.ownerDocument?.defaultView?.getComputedStyle(el).verticalAlign ?? "";
+						return va === "super" || va === "top" || va === "text-top" || /^\d/.test(va);
+					} catch { return false; }
+				};
 				const looksLikeNoteRef =
-					!!aEl?.querySelector?.("sup") ||
-					!!aEl?.parentElement?.querySelector?.("sup") ||
-					!!aEl?.innerHTML?.includes("<sup") ||
-					raw.includes("footnote") ||
-					/\[ *\d+ *\]/.test(aEl?.innerHTML ?? "")
+					!backlink && (
+						/\b(?:noteref|biblioref|glossref|doc-noteref|doc-biblioref|doc-glossref)\b/.test(noteSemantics)
+						|| computedSuper(aEl)
+						|| computedSuper(aEl?.parentElement ?? null)
+						|| !!aEl?.querySelector?.("sup")
+						|| !!aEl?.parentElement?.querySelector?.("sup")
+						|| !!aEl?.innerHTML?.includes("<sup")
+						|| raw.includes("footnote")
+						|| /\[ *\d+ *\]/.test(aEl?.innerHTML ?? "")
+					)
+				const untrustedBookMarkup = this.bookFormat === "epub" || this.bookFormat === "mobi"
 
 				// Try inline extraction first (reliable, no secondary view sizing issues).
 				// Works for both same-file and cross-file footnotes when we have a resolved target.
@@ -1390,7 +1410,9 @@ export class EngineAdapter {
 										const parentTextLen = container.parentElement.textContent?.trim()?.length ?? 0
 										if (parentTextLen > 20) container = container.parentElement
 									}
-									const html = (container).outerHTML || (container).innerHTML
+									const rawHtml = (container).outerHTML || (container).innerHTML
+									// 分页/事件链取的是书的原始章节文档；进入宿主 DOM 前先净化。
+									const html = untrustedBookMarkup ? sanitizeReaderFragment(rawHtml) : rawHtml
 									this.handlers?.onInlineFootnote?.(html, raw, undefined, this.lastNoteAnchor ?? undefined)
 								} catch (e) {
 									console.warn("[UNreader] inline footnote extract failed, fallback to jump", e)
@@ -1402,6 +1424,16 @@ export class EngineAdapter {
 							})
 						return
 					}
+				}
+
+				// EPUB/MOBI 的 FootnoteHandler 备用视图会直接加载原始书本章节到同源 frame，
+				// 绕过正文章节的净化；无法安全内联时改为跳到脚注位置，绝不开原始二级视图。
+				if (looksLikeNoteRef && untrustedBookMarkup) {
+					;(ev as CustomEvent).preventDefault()
+					if (preTarget) void this.goToTarget(preTarget as { index: number; anchor?: unknown })
+					else if (resolvedHref) void this.goTo(resolvedHref)
+					else void this.goTo(raw)
+					return
 				}
 
 				let rendered = false
@@ -2893,6 +2925,15 @@ export class EngineAdapter {
 		return fromCfi == null || fromCfi === idx
 	}
 
+	private indexHighlight(idx: number, cfi: string): void {
+		let anchors = this.contHLByIndex.get(idx)
+		if (!anchors) {
+			anchors = new Set()
+			this.contHLByIndex.set(idx, anchors)
+		}
+		anchors.add(cfi)
+	}
+
 	addHighlight(cfi: string, colorName: string, textHint?: string): void {
 		if (!cfi) return
 		// 入口先记账（而不是只在 renderHighlightIn 里记）：分页/分区的 foliate
@@ -2906,10 +2947,7 @@ export class EngineAdapter {
 		// **正文里永远不渲染**（用户报的「侧栏有批注、正文高亮和图标都没有」）。
 		// 记账后 replay 才捡得到它；`renderHighlightIn` 里那份记账照旧保留（幂等）。
 		const idxForReplay = this.sectionIndexFromPos(cfi)
-		if (idxForReplay != null) {
-			const list = this.contHLByIndex.get(idxForReplay) ?? []
-			if (!list.includes(cfi)) this.contHLByIndex.set(idxForReplay, [...list, cfi])
-		}
+		if (idxForReplay != null) this.indexHighlight(idxForReplay, cfi)
 		if (this.isContinuous && this.continuousRendered) {
 			this.highlights.set(cfi, colorName)
 			if (idxForReplay == null) return
@@ -2949,19 +2987,16 @@ export class EngineAdapter {
 	removeHighlight(cfi: string): void {
 		if (!cfi) return
 		this.highlights.delete(cfi)
-		if (this.isContinuous) {
-			const data = this.contHL.get(cfi)
-			if (data) {
-				this.clearHighlightVisuals(data)
-				this.contHL.delete(cfi)
-				for (const [k, arr] of this.contHLByIndex) {
-					const next = arr.filter(x => x !== cfi)
-					if (next.length) this.contHLByIndex.set(k, next)
-					else this.contHLByIndex.delete(k)
-				}
-			}
-			return
+		// 尚未加载的章节也会登记重放，删除时不能依赖屏幕上已有矩形。
+		for (const [idx, anchors] of this.contHLByIndex) {
+			if (anchors.delete(cfi) && !anchors.size) this.contHLByIndex.delete(idx)
 		}
+		const data = this.contHL.get(cfi)
+		if (data) {
+			this.clearHighlightVisuals(data)
+			this.contHL.delete(cfi)
+		}
+		if (this.isContinuous) return
 		if (!this.el) return
 		this.removeAnnotationSafe(cfi)
 	}
@@ -3041,6 +3076,7 @@ export class EngineAdapter {
 	 *  `restoreHighlights` 只追加，直接复用会把同一 CFI 的旧矩形和新矩形叠在一起；
 	 *  先按当前索引逐条移除，再走正常恢复链路按新数据重画。 */
 	replaceHighlights(list: { anchor: string; color: string; text?: string }[]): void {
+		this.contHLByIndex.clear()
 		for (const anchor of Array.from(this.highlights.keys())) this.removeHighlight(anchor)
 		this.restoreHighlights(list)
 	}
@@ -3078,6 +3114,7 @@ export class EngineAdapter {
 		this.footnoteHandler = null
 		if (this.contPruneTimer) { try { window.clearTimeout(this.contPruneTimer) } catch { /* ignore */ } this.contPruneTimer = 0 }
 		this.contSectionEls.clear()
+		this.contOrder = []
 		this.contFrames.forEach(f => {
 			f.stopSidebarTouch?.()
 			try { f.ro?.disconnect() } catch { /* ignore */ }
@@ -3303,23 +3340,30 @@ export class EngineAdapter {
 		}
 	}
 
+	// 占位与已加载章节始终按 contOrder 纵向堆叠。每次现读位置，图片加载后也无需清缓存。
+	// 找最后一个顶边 <= y 的位置，保留同高、跳过非正文章及首章前 -1 的语义。
+	private sectionPositionAt(y: number): number {
+		let lo = 0
+		let hi = this.contOrder.length
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1
+			const wrap = this.contSectionEls.get(this.contOrder[mid]!)
+			if (wrap && wrap.offsetTop <= y) lo = mid + 1
+			else hi = mid
+		}
+		return lo - 1
+	}
+
 	/** 视口顶端的「布局锚点」：哪一章、章内偏移多少。
-	 *  从章首顺序扫描到第一个越过视口顶的章即停（O(视口位置)，不遍历全书）。
 	 *  视口落在首章之前 / 末章之后时取最近的可锚章（章内偏移可为负/超章高，
 	 *  `restoreViewportAnchor` 会照原样加回，保证语义是「同一段内容回同一屏幕位置」）。 */
 	private viewportAnchor(): { idx: number; intra: number } | null {
 		const cont = this.continuousEl
 		if (!cont || !this.contOrder.length) return null
 		const vpTop = cont.scrollTop
-		let prev: { idx: number; intra: number } | null = null
-		for (const i of this.contOrder) {
-			const w = this.contSectionEls.get(i)
-			if (!w) continue
-			const top = w.offsetTop
-			if (top > vpTop) return prev ?? { idx: i, intra: vpTop - top }
-			prev = { idx: i, intra: vpTop - top }
-		}
-		return prev
+		const idx = this.contOrder[Math.max(0, this.sectionPositionAt(vpTop))]!
+		const wrap = this.contSectionEls.get(idx)
+		return wrap ? { idx, intra: vpTop - wrap.offsetTop } : null
 	}
 
 	/** 把 `viewportAnchor` 记录的那一段内容钉回原来的屏幕位置。
@@ -3481,8 +3525,7 @@ export class EngineAdapter {
 			const f = this.contFrames.get(i)
 			return !!w && (w.classList.contains("unreader-loaded") || !!f?.doc || !!f?.loaded)
 		}
-		const pending = this.contOrder.filter(i => !isDone(i) && !this.contFailed.has(i))
-		if (!pending.length) return
+		const pending = (i: number): boolean => !isDone(i) && !this.contFailed.has(i)
 		// 恢复开书期间：补载**收敛到目标章**（唯一在关键路径上的章）。
 		// 每多装一章都要占主线程：实测 144 章书开书期并发 6 章时各章 `getSectionDoc`
 		// 610~640ms（wall clock 几乎同时结束 = 排队），把「目标章就绪」从 ~100ms 拉到 ~640ms；
@@ -3498,13 +3541,13 @@ export class EngineAdapter {
 		// 容器尚无高度（移动端布局未稳定/切后台回来瞬间）：无法以视口为参照，
 		// 退化按文档顺序补载，避免永远等不到任何一章
 		if (cont.clientHeight <= 0) {
-			void this.loadSections(pending.slice(0, IS_MOBILE_LIKE_THRESHOLD ? 2 : 3))
+			void this.loadSections(this.contOrder.filter(pending).slice(0, IS_MOBILE_LIKE_THRESHOLD ? 2 : 3))
 			return
 		}
 		// 起始状态（尚无任何已载章）：占位 offsetTop 全为 0 无法算距离。
 		// 有恢复目标时优先载目标章 + 下一章（旧逻辑按文档序载前 3 章，恢复到远章时
 		// 要从书头开始逐步 pump 走向目标，定位动辄数秒）；无目标再按文档序补前 3 章
-		if (!this.contOrder.some(isDone)) {
+		if (![...this.contFrames.keys()].some(isDone)) {
 			const t = this.contRestoreTarget
 			if (t != null && this.contSectionEls.has(t) && !this.contFailed.has(t)) {
 				const batch = [t]
@@ -3515,18 +3558,21 @@ export class EngineAdapter {
 				return
 			}
 			// **移动端优化：减少初始预载数量**
-			void this.loadSections(pending.slice(0, IS_MOBILE_LIKE_THRESHOLD ? 1 : 3))
+			void this.loadSections(this.contOrder.filter(pending).slice(0, IS_MOBILE_LIKE_THRESHOLD ? 1 : 3))
 			return
 		}
 		const below: number[] = [] // 视口内或下方 2.5 屏内的空洞
 		const above: number[] = [] // 视口上方 1.5 屏内的空洞
-		for (const i of pending) {
+		for (let pos = Math.max(0, this.sectionPositionAt(upTrigger)); pos < this.contOrder.length; pos++) {
+			const i = this.contOrder[pos]!
 			const w = this.contSectionEls.get(i)
 			if (!w) continue
 			const top = w.offsetTop
+			if (top >= trigger) break
+			if (!pending(i)) continue
 			const bottom = top + w.offsetHeight
-			if (top < trigger && bottom > vpTop) below.push(i)
-			else if (bottom <= vpTop && (w.offsetHeight > 0 ? bottom : top) > upTrigger) above.push(i)
+			if (bottom > vpTop) below.push(i)
+			else if (bottom > upTrigger) above.push(i)
 		}
 		// 补载后追加一次卸载调度：初始恢复/跳转落点填充不受 scroll 事件驱动，
 		// 没有这一步时初始态活 frame 可超阈值且永不回收（半透明窗口下即闪烁源）
@@ -3559,17 +3605,14 @@ export class EngineAdapter {
 		// 用户上滚也不再触发。未到底时的补载仍完全由 below/above 分支按视口缓冲带负责。
 		const maxScroll = cont.scrollHeight - cont.clientHeight
 		if (cont.scrollTop < maxScroll - 2) return
-		let downBest = -1
-		let downDist = Infinity
-		for (const i of pending) {
-			const w = this.contSectionEls.get(i)
-			if (!w) continue
-			const top = w.offsetTop
-			if (top < vpBottom) continue
-			const d = top - vpBottom
-			if (d < downDist) { downDist = d; downBest = i }
+		for (let pos = Math.max(0, this.sectionPositionAt(vpBottom - 1)); pos < this.contOrder.length; pos++) {
+			const i = this.contOrder[pos]!
+			const wrap = this.contSectionEls.get(i)
+			if (wrap && wrap.offsetTop >= vpBottom && pending(i)) {
+				void this.loadSections([i])
+				break
+			}
 		}
-		if (downBest >= 0) void this.loadSections([downBest])
 	}
 
 	/** leaf 重新可见（切回标签页/布局变化）时驱动一次填充与进度上报：
@@ -3909,12 +3952,17 @@ export class EngineAdapter {
 				}
 			} catch { /* ignore */ }
 		}
+		const untrustedBookMarkup = this.bookFormat === "epub" || this.bookFormat === "mobi"
+		// EPUB/MOBI 章节是任意外部文件；先摘掉脚本/事件/危险表单，再让内部相对链接与
+		// blob 资源走完改写。合成 TXT/Feed/HTML 已在各自构建入口净化过，不重复加开销。
+		if (untrustedBookMarkup) stripActiveReaderContent(doc)
 		// EPUB 专属：展平 epub:type 开关节点（epub:switch / epub:case / epub:default），
 		// MOBI 不使用这些标签，无副作用
 		if (this.bookFormat === "epub") this.flattenEpubSwitches(doc)
 		// rewriteResourcesLocal 对 MOBI 自动跳过（方法开头检查 book.loadBlob）
 		await this.rewriteResourcesLocal(doc, secIdStr)
 		const anchors = await this.rewriteAnchors(doc, idx, secIdStr)
+		if (untrustedBookMarkup) sanitizeReaderDocument(doc)
 		this.injectFrameCss(doc)
 		// HTML 序列化（不能用 XMLSerializer）：见 serializeFrameHtml 注释
 		const html = serializeFrameHtml(doc)
@@ -4066,18 +4114,12 @@ export class EngineAdapter {
 	/** 视口中心所在章的 contOrder 位置（找不到包含者时取最近章） */
 	private orderPosAtViewport(cont: HTMLElement): number {
 		const center = cont.scrollTop + cont.clientHeight / 2
-		let best = -1
-		let bestDist = Infinity
-		for (const [idx, w] of this.contSectionEls) {
-			const pos = this.contOrder.indexOf(idx)
-			if (pos < 0) continue
-			const top = w.offsetTop
-			const bottom = top + w.offsetHeight
-			if (center >= top && center < bottom) return pos
-			const dist = center < top ? top - center : center - bottom
-			if (dist < bestDist) { bestDist = dist; best = pos }
-		}
-		return best
+		const pos = this.sectionPositionAt(center)
+		if (pos < 0) return this.contOrder.length ? 0 : -1
+		const current = this.contSectionEls.get(this.contOrder[pos]!)
+		const next = this.contSectionEls.get(this.contOrder[pos + 1]!)
+		if (current && next && next.offsetTop - center < center - current.offsetTop - current.offsetHeight) return pos + 1
+		return pos
 	}
 
 	/** 阈值卸载：常驻 frame 超过 keep 时，滚动停顿 400ms 后卸载「远离当前章且远离视口」的章节。
@@ -4093,7 +4135,7 @@ export class EngineAdapter {
 		// 回收会被立即重载，形成加载-卸载抖动；只回收行进方向后方的远章。
 		const keep = this.contKeepThreshold()
 		const target = Math.max(4, keep - 4)
-		const loaded = this.contOrder.filter(i => !!this.contFrames.get(i)?.doc)
+		const loaded = [...this.contFrames.keys()].filter(i => !!this.contFrames.get(i)?.doc).sort((a, b) => a - b)
 		if (loaded.length <= keep) return
 		const curPos = this.contOrder.indexOf(this.currentIndex)
 		let pathLo = -1
@@ -5320,17 +5362,9 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 		const sizes = this.bookByteSizes()
 		if (!cont || !sizes) return null
 		const viewCenter = cont.scrollTop + cont.clientHeight / 2
-		let cur = 0
-		this.contSectionEls.forEach((elx, idx) => {
-			if (elx.offsetTop <= viewCenter) cur = idx
-		})
-		let sizeBefore = 0
-		let sizeOfCur = 0
-		for (let i = 0; i < sizes.sizes.length; i++) {
-			const sz = sizes.sizes[i]!
-			if (i < cur) sizeBefore += sz
-			else if (i === cur) sizeOfCur = sz
-		}
+		const cur = this.contOrder[this.sectionPositionAt(viewCenter)] ?? 0
+		const sizeBefore = sizes.prefix[cur] ?? sizes.total
+		const sizeOfCur = sizes.sizes[cur] ?? 0
 		const wrap = this.contSectionEls.get(cur)
 		const local = wrap ? Math.max(0, Math.min(1, (viewCenter - wrap.offsetTop) / Math.max(1, wrap.offsetHeight))) : 0
 		return { idx: cur, sizePos: sizeBefore + local * sizeOfCur }
@@ -5425,12 +5459,11 @@ html,body{overflow-y:hidden!important;overflow-x:auto;${boxReset}touch-action:pa
 			// 目标网址）。书 / Feed / 网页 / TXT 四种源在连续渲染下共用这一条链路，
 			// 所以修在这里才是一次收口 —— foliate 自己的 `#handleLinks` 只覆盖它自己
 			// 渲染的帧（见 `external-link` 监听那段）。
-			// 非白名单协议（相对地址、`javascript:`、`obsidian://` 等）维持旧行为不拦，
-			// 交给浏览器/宿主自己判定。
 			const url = externalUrlOf(href, a)
-			if (!url) return
+			// 非白名单协议（相对地址、`javascript:`、`obsidian://` 等）也必须吞掉：
+			// 默认导航会把 srcdoc 帧带走，`javascript:` 更会在同源权限下执行。
 			e.preventDefault()
-			openExternalLink(url)
+			if (url) openExternalLink(url)
 			return
 		}
 		e.preventDefault()
@@ -6277,17 +6310,10 @@ ${darkBase}
 		const cont = this.continuousEl
 		if (!cont || !this.continuousRendered) return null
 		const viewCenter = cont.scrollTop + cont.clientHeight / 2
-		let cur = -1
-		// 视口**顶边**归属章：只服务于身份章判定（跳转落点是否还成立）；
-		// 章节归属与进度口径不变（仍按视口中心 / 归属窗口）
-		let curTop = -1
-		const viewTop = cont.scrollTop
-		this.contSectionEls.forEach((elx, idx) => {
-			// 同一个 offsetTop 读一次：这是每帧路径，重复的布局读取不值得
-			const top = elx.offsetTop
-			if (top <= viewCenter) cur = idx
-			if (top <= viewTop) curTop = idx
-		})
+		const pos = this.sectionPositionAt(viewCenter)
+		const cur = this.contOrder[pos] ?? -1
+		const curTop = (this.contSectionEls.get(cur)?.offsetTop ?? Infinity) <= cont.scrollTop
+			? cur : this.contOrder[this.sectionPositionAt(cont.scrollTop)] ?? -1
 		if (cur < 0) return null
 		const wrap = this.contSectionEls.get(cur)
 		const h = Math.max(1, wrap?.offsetHeight ?? 1)
@@ -6431,8 +6457,7 @@ ${darkBase}
 		const idx = this.sectionIndexFromPos(anchor)
 		if (idx == null || idx < 0 || idx >= sizes.sizes.length) return null
 		const sizePerLoc = 1500
-		let sizeBefore = 0
-		for (let i = 0; i < idx; i++) sizeBefore += sizes.sizes[i]!
+		const sizeBefore = sizes.prefix[idx] ?? 0
 		const local = this.localFractionFromPos(anchor)
 		const sizePos = sizeBefore + local * sizes.sizes[idx]!
 		const total = Math.max(1, Math.ceil(sizes.total / sizePerLoc))
@@ -6876,9 +6901,7 @@ ${darkBase}
 	private async renderHighlightIn(idx: number, cfi: string, colorName: string, textHint?: string): Promise<void> {
 		this.highlights.set(cfi, colorName)
 		if (textHint) this.hlTextHints.set(cfi, textHint)
-		let list = this.contHLByIndex.get(idx) ?? []
-		if (!list.includes(cfi)) list = [...list, cfi]
-		this.contHLByIndex.set(idx, list)
+		this.indexHighlight(idx, cfi)
 		const f = this.contFrames.get(idx)
 		const d = f?.doc
 		if (!f || !d || !d.body) return // frame 未就绪：wireFrame 完成后会 replay
@@ -7279,7 +7302,7 @@ ${darkBase}
 	scheduleHlReflow(idx: number): void {
 		if (this.hlNoReanchor()) return
 		const list = this.contHLByIndex.get(idx)
-		if (!list?.length) return
+		if (!list?.size) return
 		const old = this.hlReflowTimers.get(idx)
 		if (old) window.clearTimeout(old)
 		this.hlReflowTimers.set(idx, window.setTimeout(() => {

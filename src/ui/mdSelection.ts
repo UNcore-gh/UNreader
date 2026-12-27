@@ -273,8 +273,6 @@ export class MdSelectionController {
 	private selectionGateTimer = 0;
 	/** 手指/笔正压在**笔记正文**上的手势（见 onPointerDown / shouldGateAnnotationChrome） */
 	private gesture: { pointerId: number } | null = null;
-	/** 点正文时，等触摸会话先完成“误塌陷选区恢复”，到抬手后再收工具条。 */
-	private dismissToolbarOnRelease: number | null = null;
 	/** 工具条因“开始阅读/滚动”主动收起，但**保留文字选区**。
 	 *  此时禁止 selectionchange 把工具条立刻重新弹出来；下一次用户按下正文（重新选词）
 	 *  才解除。第二次点正文时工具条已经退场，由原生选区行为正常清掉文字。 */
@@ -359,6 +357,8 @@ export class MdSelectionController {
 			enabled: () => Platform.isMobile,
 			tools: node => this.toolbar.containerEl.contains(node),
 			refreshed: () => this.capture(),
+			// 仅确认轻点后收起。拖动选区、系统接管手柄都可能产生 release。
+			onBodyTap: () => this.scheduleToolbarPark(),
 			ended: () => { this.pending = null; this.toolbar.hide(); },
 			onDragVisibilityChange: active => this.deps.onBodyDragChange?.(active),
 		});
@@ -790,7 +790,6 @@ export class MdSelectionController {
 		this.toolbar.containerEl.remove();
 		this.hideHighlightEditor();
 		this.highlightPopover.containerEl.remove();
-		this.dismissToolbarOnRelease = null;
 		this.toolbarParked = false;
 		this.toolbarShownAt = 0;
 		// 视图关闭 / 切模式：让位窗口必须跟着散 —— 否则官方快速编辑栏在本会话里再也出不来
@@ -951,19 +950,11 @@ export class MdSelectionController {
 	 *  （不看 target 无条件重采）→ `test:md-selection` 的 P11 必须变红。 */
 	private readonly onPointerUp = (e: PointerEvent): void => {
 		if (!this.attached) return;
-		const shouldPark = this.dismissToolbarOnRelease === e.pointerId;
-		if (shouldPark) this.dismissToolbarOnRelease = null;
 		// 抬手 ⇒ 侧轨立刻恢复可点（拖动选区结束，用户接下来通常就是要按按钮）。
 		// 放在最前：下面有几条早退，漏一条就会剩下面板永久不吃触摸。
 		// 手势这一条先结清：**工具条子树内的 pointerup 也要结清**，否则一次点按会把
 		// 手势挂到安全网（`CHROME_GATE_MAX_MS`）才放行（用户会看到「点一下之后那栏半天不回来」）。
 		this.endChromeGesture(e);
-		if (shouldPark) {
-			// 触摸会话在自己的 window/document capture 阶段已先恢复原选区；这里再收 UI，
-			// 就不会把用户刚选的文字一起弄丢。
-			this.scheduleToolbarPark();
-			return;
-		}
 		if (!breakFlag("__UR_BREAK_STICKY_BAR")) {
 			const target = e.target;
 			if (target instanceof Node && this.toolbar.containerEl.contains(target)) return;
@@ -1313,7 +1304,6 @@ export class MdSelectionController {
 		if (this.mobile.active && e.pointerType === "touch") {
 			// 不能在这里同步 hide：浏览器随后还会把 live selection 折叠一次，而触摸会话
 			// 要到抬手/click 才把它精确恢复。先让那一段完成，抬手时再收工具条。
-			this.dismissToolbarOnRelease = e.pointerId;
 			this.beginChromeGesture(e);
 			return;
 		}
@@ -1327,10 +1317,6 @@ export class MdSelectionController {
 	private readonly onPointerCancel = (e: PointerEvent): void => {
 		if (!this.attached) return;
 		this.endChromeGesture(e);
-		if (this.dismissToolbarOnRelease === e.pointerId) {
-			this.dismissToolbarOnRelease = null;
-			this.scheduleToolbarPark();
-		}
 	};
 
 	/** ② 的收口补通道之一：**window 捕获**阶段的 pointerup / cancel。
@@ -1341,10 +1327,6 @@ export class MdSelectionController {
 	private readonly onWindowRelease = (e: PointerEvent): void => {
 		if (!this.attached) return;
 		this.endChromeGesture(e);
-		if (this.dismissToolbarOnRelease === e.pointerId) {
-			this.dismissToolbarOnRelease = null;
-			this.scheduleToolbarPark();
-		}
 	};
 
 	/** ② 的收口补通道之二：**触摸通道的 touches 清空**。
@@ -1355,15 +1337,8 @@ export class MdSelectionController {
 	private readonly onTouchRelease = (e: TouchEvent): void => {
 		if (!this.attached) return;
 		if (e.touches.length > 0) return;
-		const shouldPark = this.dismissToolbarOnRelease !== null;
-		this.dismissToolbarOnRelease = null;
-		if (!this.gesture) {
-			if (shouldPark) this.scheduleToolbarPark();
-			return;
-		}
 		this.gesture = null;
 		this.syncAnnotationChrome();
-		if (shouldPark) this.scheduleToolbarPark();
 	};
 
 	/** ② 的收口补通道之三：**页面转后台**（切应用 / 锁屏 / 系统返回）。
@@ -1396,6 +1371,8 @@ export class MdSelectionController {
 		// 是否落在工具条子树内（与上方空白点按路径同一套「容器内不算外部」口径）。
 		const t = e.target;
 		if (t instanceof Node && this.toolbar.containerEl.contains(t)) return;
+		// 拖选到页边会自动滚动正文，工具条须继续跟随新的选区。
+		if (this.mobile.adjustingRange) return;
 		const view = this.deps.view();
 		if (!view || !(t instanceof Node) || !view.contentEl.contains(t)) return;
 		// source / 实时预览：刚选中文字时键盘弹起也会搬一次 CM6 滚动层，这一拍不是
@@ -1429,7 +1406,7 @@ export class MdSelectionController {
 	 *  清掉，click 便不再受保护，用户看到的仍是“工具栏刚收、选中的字也没了”。 */
 	private scheduleToolbarPark(): void {
 		(this.ownerDoc().defaultView ?? window).setTimeout(() => {
-			if (this.attached) this.parkToolbarForReading();
+			if (this.attached && this.mobile.active && !this.mobile.adjustingRange) this.parkToolbarForReading();
 		}, 0);
 	}
 

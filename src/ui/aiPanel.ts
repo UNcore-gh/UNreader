@@ -17,10 +17,11 @@ import {
 	withSystemLanguage,
 	type AiBlock,
 } from "../core/aiTasks";
-import { detectUnagent, unagentGuidance, hasUnagentSelectionHandoff, unagentSelectionHandoffGuidance, openUnagentSelectionChat } from "../core/unagentBridge";
+import { detectUnagent, unagentGuidance, hasUnagentSelectionHandoff, unagentSelectionHandoffGuidance, openUnagentSelectionChat, type SelectionAiTask } from "../core/unagentBridge";
 import { VersionBar, type AiVersion } from "./versionBar";
 import type { Bounds } from "./floatingPlacement";
 import type { AiCustomFunction, AiFunctionScope, AiSettings, AiToolEntry, UnagentAIApi } from "../types";
+import { ownerDocumentOf } from "../core/domRealm";
 
 /** 「选中文字」类任务的结果卡片（真机 = readerView 的译文卡片，与划词翻译同一张）：
  *  chunk/finish/fail 由面板在同一次请求的生命周期里调用。 */
@@ -143,6 +144,7 @@ export class AIPanel {
 	private abort: AbortController | null = null;
 	private selectionHandoffAbort: AbortController | null = null;
 	private ignoreOutsideUntil = 0;
+	private outsideDoc: Document | null = null;
 	private selectionAtOpen: string | null = null;
 	/** 阴性对照（`?legacy-no-original=1`）：关掉逐块原文快照 = 本特性之前的形态（跑完只有
 	 *  正文里那一版，没有版本条也就切不回去）。G7 的断言在阴性档必须变红、其余组仍绿。
@@ -198,7 +200,8 @@ export class AIPanel {
 		this.render();
 		this.containerEl.addClass("is-open");
 		openFloatingPanel(this.containerEl, () => this.close());
-		document.addEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = ownerDocumentOf(this.containerEl);
+		this.outsideDoc.addEventListener("pointerdown", this.onDocPointerDown, true);
 		this.callbacks.onOpened?.();
 		this.callbacks.onOpenChange?.(true);
 	}
@@ -211,7 +214,8 @@ export class AIPanel {
 		this.editor = null;
 		this.selectionAtOpen = null;
 		this.containerEl.removeClass("is-open");
-		document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		(this.outsideDoc ?? ownerDocumentOf(this.containerEl)).removeEventListener("pointerdown", this.onDocPointerDown, true);
+		this.outsideDoc = null;
 		this.callbacks.onOpenChange?.(false);
 	}
 
@@ -533,7 +537,7 @@ export class AIPanel {
 			return;
 		}
 		if (tool.scope === "selection") {
-			void this.startSelectionTask(`${tool.prompt.trim()}（用${systemLanguageName()}回答，保留代码、公式、链接和专有名词。）`, selectionText);
+			void this.startSelectionTask(`${tool.prompt.trim()}（用${systemLanguageName()}回答，保留代码、公式、链接和专有名词。）`, selectionText, { kind: "tool", name: tool.name });
 			return;
 		}
 		const typography = tool.mode === "typography";
@@ -548,6 +552,7 @@ export class AIPanel {
 	selectionToolEntries(): AiToolEntry[] {
 		return this.getSettings().customFunctions.filter(fn => fn.enabled !== false && fn.scope === "selection").map(({id, name}) => ({id, name}));
 	}
+
 
 	runToolById(id: string, selectionText?: string): void {
 		const fn = this.getSettings().customFunctions.find(tool => tool.id === id);
@@ -651,7 +656,7 @@ export class AIPanel {
 	}
 
 	/** 点击前锁定原文，随后打开 UNbot；不再在正文下方创建结果卡片。 */
-	private async startSelectionTask(system: string, injectedText?: string): Promise<void> {
+	private async startSelectionTask(system: string, injectedText?: string, task?: SelectionAiTask): Promise<void> {
 		const selection = injectedText?.trim() || this.callbacks.getSelectionText()?.trim() || this.selectionAtOpen;
 		if (!selection) {
 			new Notice("请先在正文中选中文字，再运行该工具");
@@ -664,6 +669,7 @@ export class AIPanel {
 			const handedOff = await openUnagentSelectionChat(this.callbacks.app, system, selection, {
 				quickComposer: this.getSettings().quickComposer,
 				signal: controller.signal,
+				...(task ? { task } : {}),
 			});
 			if (handedOff && !controller.signal.aborted) {
 				if (this.selectionHandoffAbort === controller) this.selectionHandoffAbort = null;

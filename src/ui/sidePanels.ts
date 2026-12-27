@@ -20,6 +20,7 @@ import { resolveNoteExcerpt } from "../core/noteExcerpt";
 import { revealFileInFolder } from "../core/fileReveal";
 import { openExternalLink } from "../core/externalLink";
 import { canApplyNativeSidebarAnnotationAction } from "../core/nativeSidebarState";
+import { eventDocumentOf, writeClipboardText } from "../core/domRealm";
 import type { AnnotationFileData, StoredBookmark, StoredHighlight } from "../core/annotationStore";
 import type { BookshelfCategoryFilter, FeedEntryKind, FeedFilter } from "../types";
 import type UNreaderPlugin from "../main";
@@ -81,12 +82,9 @@ interface FileManagerInternals {
 	promptForFileRename?: (file: TAbstractFile) => unknown
 }
 
-async function copyPlainText(text: string): Promise<void> {
-	try {
-		await navigator.clipboard.writeText(text);
-	} catch {
-		/* 无剪贴板权限 / 非安全上下文：静默（卡片上的「复制路径」同一口径） */
-	}
+async function copyPlainText(text: string, owner?: Node | Document | null): Promise<void> {
+	/* 无剪贴板权限 / 非安全上下文：静默（卡片上的「复制路径」同一口径） */
+	await writeClipboardText(text, owner ?? document);
 }
 
 /** 菜单打开期间让卡片的动作组保持显形（指针移开后按钮不会缩回去）。
@@ -103,7 +101,7 @@ function markCardMenuOpen(menu: Menu, event: MouseEvent): void {
  *  只复刻**文件菜单里真的存在、且用户在这里用得上**的项：打开 / 新标签页 / 在右侧打开 /
  *  复制路径 / 重命名 / 在文件浏览器中显示 / 删除。不搬「新建笔记 / 新建文件夹 / 排序方式」
  *  那些**属于文件树本身**的项 —— 它们在一张书籍卡上点出来只会是噪声。 */
-function addFallbackFileItems(app: App, menu: Menu, file: TFile): void {
+function addFallbackFileItems(app: App, menu: Menu, file: TFile, owner?: Node | Document | null): void {
 	menu.addItem(item => item
 		.setSection("open")
 		.setTitle("打开")
@@ -126,7 +124,7 @@ function addFallbackFileItems(app: App, menu: Menu, file: TFile): void {
 		.setSection("action")
 		.setTitle("复制文件路径")
 		.setIcon("copy")
-		.onClick(() => { void copyPlainText(file.path); }));
+		.onClick(() => { void copyPlainText(file.path, owner); }));
 	const rename = (app.fileManager as unknown as FileManagerInternals | undefined)?.promptForFileRename;
 	if (typeof rename === "function") {
 		menu.addItem(item => item
@@ -151,9 +149,9 @@ function addFallbackFileItems(app: App, menu: Menu, file: TFile): void {
 /** 兜底菜单的**可测入口**（`test:menu-anchor` 直接构造它并逐项核对）。
  *  导出的理由：`showFileMenu` 是私有函数，而「文件浏览器不在时菜单还有哪些项」是这次
  *  修法的核心契约 —— 靠源码字符串断言不出「项真的齐」。 */
-export function buildFallbackFileMenu(app: App, file: TFile): Menu {
+export function buildFallbackFileMenu(app: App, file: TFile, owner?: Node | Document | null): Menu {
 	const menu = new Menu();
-	addFallbackFileItems(app, menu, file);
+	addFallbackFileItems(app, menu, file, owner);
 	return menu;
 }
 
@@ -175,10 +173,11 @@ function showFileMenu(
 ): void {
 	const leaf = app.workspace.getLeavesOfType("file-explorer")[0];
 	const view = leaf?.view as unknown as NativeFileExplorerMenuView | undefined;
+	const owner = eventDocumentOf(event);
 	if (!view?.onFileContextMenu) {
 		// ② 兜底：与原生菜单走**同一个事件名**，其它插件照样能把项加进来
 		// （只少了文件浏览器 view 自己那几项 —— 那些由 `buildFallbackFileMenu` 复刻）。
-		const fallback = buildFallbackFileMenu(app, file);
+		const fallback = buildFallbackFileMenu(app, file, owner);
 		addPluginItems?.(fallback);
 		markCardMenuOpen(fallback, event);
 		app.workspace.trigger("file-menu", fallback, file, "file-explorer-context-menu", null);

@@ -49,17 +49,23 @@ export function showCardThumb(thumb: CardThumb, url: string, onSettled?: () => v
 /** 卡片可见时才发起取图。root 为抽屉的滚动容器（`listEl`），与旧的封面观察器同参数。 */
 export class CardThumbObserver {
 	private observer: IntersectionObserver | null = null;
+	private observerWindow: Window | null = null;
 	private loaders = new WeakMap<Element, () => void>();
 
 	constructor(private getRoot: () => HTMLElement | null) {}
 
 	observe(card: HTMLElement, load: () => void): void {
-		if (typeof IntersectionObserver === "undefined") {
+		const ownerWindow = card.ownerDocument?.defaultView ?? window;
+		const ObserverCtor = (ownerWindow as Window & { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+			?? (typeof IntersectionObserver === "undefined" ? undefined : IntersectionObserver);
+		if (!ObserverCtor) {
 			load();
 			return;
 		}
+		if (this.observer && this.observerWindow !== ownerWindow) this.reset();
 		if (!this.observer) {
-			this.observer = new IntersectionObserver(entries => {
+			this.observerWindow = ownerWindow;
+			this.observer = new ObserverCtor(entries => {
 				for (const entry of entries) {
 					if (!entry.isIntersecting) continue;
 					this.observer?.unobserve(entry.target);
@@ -75,6 +81,7 @@ export class CardThumbObserver {
 	reset(): void {
 		try { this.observer?.disconnect(); } catch { /* ignore */ }
 		this.observer = null;
+		this.observerWindow = null;
 		this.loaders = new WeakMap<Element, () => void>();
 	}
 }
